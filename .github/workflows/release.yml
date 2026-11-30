@@ -1,0 +1,82 @@
+# ABOUTME: GitHub Actions release workflow for sgx — verifies, builds, and publishes on a v* tag
+# ABOUTME: Tag push is the only way to publish; workflow_dispatch runs the same steps as a dry run
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run every step but skip creating the GitHub release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Run ruff (lint + format check)
+        run: uv run ruff check . && uv run ruff format --check .
+
+      - name: Run mypy
+        run: uv run mypy src/sgx
+
+      - name: Run tests
+        run: uv run pytest
+
+      - name: Resolve version and guard the tag
+        id: ver
+        run: |
+          set -euo pipefail
+          version="$(uv run python -c "import tomllib,pathlib;print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match pyproject version ${version} (expected v${version})"
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Extract release notes from CHANGELOG.md
+        run: uv run python scripts/release_notes.py "${{ steps.ver.outputs.version }}" > release-notes.md
+
+      - name: Show release notes (dry run)
+        if: github.ref_type != 'tag'
+        run: cat release-notes.md
+
+      - name: Upload build artifacts
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Create GitHub release
+        if: github.ref_type == 'tag' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
+            --verify-tag \
+            dist/*
