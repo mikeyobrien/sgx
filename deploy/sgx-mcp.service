@@ -5,9 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/Projects/sgx
+# Portable: %h is the service user's home, so no absolute user paths.
+# Adjust to wherever you cloned the repo (this assumes ~/projects/sgx).
+WorkingDirectory=%h/projects/sgx
 EnvironmentFile=%h/.sgx/mcp.env
-ExecStart=/home/mobrienv/.local/bin/uv run --extra mcp sgx mcp --transport http
+# uv is installed per-user by `uv tool install` / the installer; make sure the
+# unit can find it without hardcoding an absolute path.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env uv run --extra mcp sgx mcp --transport http
 Restart=on-failure
 RestartSec=5
 
