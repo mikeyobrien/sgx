@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import json
+import re
+import time
+from datetime import date
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -11,12 +14,44 @@ import httpx
 from . import __version__
 from .auth import XaiAuthStore, get_xai_auth
 
+# Single source of truth for the default model: cli, preparser, and the MCP
+# server all import this so a bump can never leave one surface behind.
 DEFAULT_MODEL = "grok-4.7"
 MULTI_AGENT_MODEL = "grok-4.20-multi-agent"
 USER_AGENT = f"sgx/{__version__} (+https://github.com/mikeyobrien/sgx)"
 
 # Status codes that mean the access token is dead (expired or revoked).
 _AUTH_FAILURE_STATUSES = (401, 403)
+
+# Transient server/rate-limit statuses worth retrying with backoff.
+_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+_MAX_ATTEMPTS = 3
+_BACKOFF_BASE_SECONDS = 0.5
+_BACKOFF_MAX_SECONDS = 8.0
+# Response-body words that mean "your credentials are the problem", as opposed
+# to a plan/tier/quota refusal that a token refresh cannot fix.
+_AUTH_FAILURE_WORDS = ("token", "unauthorized", "unauthenticated", "expired", "invalid auth")
+_NON_AUTH_403_WORDS = ("tier", "quota", "plan", "permission", "not entitled", "subscription")
+
+
+class XaiApiError(RuntimeError):
+    """A transport or HTTP failure talking to the xAI API.
+
+    Subclasses RuntimeError so existing CLI/MCP error paths keep working, while
+    carrying status_code/retryable so callers can tell an operational failure
+    (exit 1) from an unexpected bug (exit 2).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
 
 
 def _refresh_sgx_token_now() -> bool:
@@ -27,6 +62,66 @@ def _refresh_sgx_token_now() -> bool:
         return False
 
 
+def _active_source() -> Optional[str]:
+    """Which credential source a store-resolved call will use ('sgx', 'hermes', ...)."""
+    try:
+        from .auth import resolve_credentials
+
+        return str(resolve_credentials().get("source") or "")
+    except Exception:
+        return None
+
+
+def _looks_like_auth_failure(status_code: int, body: str) -> bool:
+    """True when a 401/403 is about credentials rather than plan/tier limits."""
+    if status_code == 401:
+        return True
+    if status_code != 403:
+        return False
+    lowered = (body or "").lower()
+    if any(word in lowered for word in _NON_AUTH_403_WORDS):
+        return False
+    return any(word in lowered for word in _AUTH_FAILURE_WORDS)
+
+
+def _retry_after_seconds(resp: httpx.Response) -> Optional[float]:
+    raw = resp.headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return None
+
+
+def _backoff_seconds(attempt: int) -> float:
+    return min(_BACKOFF_MAX_SECONDS, _BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)))
+
+
+def _send(
+    method: str,
+    path: str,
+    *,
+    json_body: Optional[dict],
+    timeout: float,
+    credentials: Optional[Dict[str, str]],
+) -> httpx.Response:
+    api_key, base_url = get_xai_auth(credentials)
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": USER_AGENT,
+    }
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        return client.request(
+            method,
+            f"{base_url.rstrip('/')}{path}",
+            headers=headers,
+            json=json_body,
+        )
+
+
 def _api_request(
     method: str,
     path: str,
@@ -34,36 +129,102 @@ def _api_request(
     json_body: Optional[dict] = None,
     timeout: float = 60.0,
     credentials: Optional[Dict[str, str]] = None,
+    max_retries: int = _MAX_ATTEMPTS - 1,
 ) -> httpx.Response:
-    """Send one xAI API request, refreshing the OAuth token once on 401/403.
+    """Send one xAI API request with bounded retries and a scoped auth refresh.
 
-    The refresh-and-retry only runs for store-resolved credentials (credentials
-    is None). Explicit credential overrides are used exactly as given.
+    - Transport failures (timeout, DNS, connection reset) raise XaiApiError
+      after the retries are exhausted instead of leaking httpx exceptions.
+    - 429/502/503/504 retry with exponential backoff (honouring Retry-After).
+      POSTs only retry 429 — a 5xx may already have been processed and billed.
+    - A 401 (or a credentials-flavoured 403) triggers one token refresh, but
+      only when the active source is the native sgx store; an explicit
+      credential override or an XAI_API_KEY/Hermes credential is never
+      silently swapped for a rotated sgx token.
     """
+    attempts = max(1, max_retries + 1)
+    refresh_allowed = credentials is None and _active_source() == "sgx"
+    refreshed = False
 
-    def attempt() -> httpx.Response:
-        api_key, base_url = get_xai_auth(credentials)
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": USER_AGENT,
-        }
-        if json_body is not None:
-            headers["Content-Type"] = "application/json"
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-            return client.request(
-                method,
-                f"{base_url.rstrip('/')}{path}",
-                headers=headers,
-                json=json_body,
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = _send(
+                method, path, json_body=json_body, timeout=timeout, credentials=credentials
             )
+        except httpx.TimeoutException as exc:
+            if attempt < attempts:
+                time.sleep(_backoff_seconds(attempt))
+                continue
+            raise XaiApiError(
+                f"xAI API request timed out after {timeout:.0f}s ({method} {path}). "
+                "Retry, or raise the timeout for long research runs.",
+                retryable=True,
+            ) from exc
+        except httpx.RequestError as exc:
+            if attempt < attempts:
+                time.sleep(_backoff_seconds(attempt))
+                continue
+            raise XaiApiError(
+                f"Could not reach the xAI API ({method} {path}): {exc}. "
+                "Check network connectivity and the base URL.",
+                retryable=True,
+            ) from exc
 
-    resp = attempt()
-    if resp.status_code in _AUTH_FAILURE_STATUSES and credentials is None:
-        # The token may have died between resolution and the call (or been
-        # revoked server-side). Refresh once and retry before surfacing 403.
-        if _refresh_sgx_token_now():
-            resp = attempt()
-    return resp
+        if resp.status_code in _AUTH_FAILURE_STATUSES:
+            if (
+                refresh_allowed
+                and not refreshed
+                and _looks_like_auth_failure(resp.status_code, resp.text)
+            ):
+                refreshed = True
+                if _refresh_sgx_token_now():
+                    continue
+            return resp
+
+        retryable_status = resp.status_code in _RETRYABLE_STATUSES and (
+            method.upper() == "GET" or resp.status_code == 429
+        )
+        if retryable_status and attempt < attempts:
+            time.sleep(_retry_after_seconds(resp) or _backoff_seconds(attempt))
+            continue
+        return resp
+
+    raise XaiApiError("xAI API request failed after retries", retryable=True)
+
+
+def _raise_for_status(resp: httpx.Response, *, action: str) -> None:
+    """Turn a non-2xx response into XaiApiError (retryable when transient)."""
+    if resp.is_success:
+        return
+    try:
+        body: Any = resp.json()
+    except Exception:
+        body = resp.text[:2000]
+    raise XaiApiError(
+        f"xAI API error {resp.status_code} during {action}: {body}",
+        status_code=resp.status_code,
+        retryable=resp.status_code in _RETRYABLE_STATUSES,
+    )
+
+
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _validate_date(value: Optional[str], flag: str) -> Optional[str]:
+    """Reject anything that is not an ISO YYYY-MM-DD date, before spending a call."""
+    if value is None:
+        return None
+    candidate = str(value).strip()
+    if not candidate:
+        return None
+    # Strict YYYY-MM-DD: date.fromisoformat also accepts "20261101", which the
+    # x_search tool does not.
+    if not _ISO_DATE_RE.fullmatch(candidate):
+        raise ValueError(f"{flag} must be an ISO date (YYYY-MM-DD), got {value!r}")
+    try:
+        return date.fromisoformat(candidate).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"{flag} must be an ISO date (YYYY-MM-DD), got {value!r}") from exc
 
 
 def _extract_output_text(data: dict) -> str:
@@ -181,7 +342,10 @@ def x_search(
     """
     chosen_model = model or DEFAULT_MODEL
 
-    # Basic date range validation
+    # Date validation happens before any billed call: a malformed --after would
+    # otherwise reach the API as-is and waste a request.
+    after = _validate_date(after, "--after")
+    before = _validate_date(before, "--before")
     if after and before and after > before:
         raise ValueError(f"--after ({after}) cannot be after --before ({before})")
 
@@ -249,13 +413,13 @@ def x_search(
     )
 
     if resp.status_code == 400 and "only the grok-4 family" in resp.text.lower():
-        raise RuntimeError(
+        raise XaiApiError(
             f"xAI requires a Grok 4 family model for x_search. "
-            f"Current model: {chosen_model}. Use --model grok-4.7 or another Grok 4 model."
+            f"Current model: {chosen_model}. Use --model {DEFAULT_MODEL} or another Grok 4 model.",
+            status_code=400,
         )
 
-    if not resp.is_success:
-        raise RuntimeError(f"xAI API error {resp.status_code}: {resp.text[:2000]}")
+    _raise_for_status(resp, action="x_search")
 
     data = resp.json()
 
@@ -291,6 +455,9 @@ def x_search(
         "model": chosen_model,
         "query": query,
         "web": web,
+        # Tokens/billed-tool accounting: agents and operators need this to see
+        # what a call cost without a separate billing surface.
+        "usage": data.get("usage", {}) or {},
     }
 
 
@@ -314,6 +481,7 @@ def multi_agent_research(
     effort: str = "low",
     tools: Optional[List[str]] = None,
     credentials: Optional[Dict[str, str]] = None,
+    timeout: float = 300.0,
 ) -> Dict[str, Any]:
     """
     Run a deep research query using xAI's multi-agent model.
@@ -367,16 +535,10 @@ def multi_agent_research(
         payload["tools"] = enabled_tools
 
     resp = _api_request(
-        "POST", "/responses", json_body=payload, timeout=300.0, credentials=credentials
+        "POST", "/responses", json_body=payload, timeout=timeout, credentials=credentials
     )  # Multi-agent can take time
 
-    if not resp.is_success:
-        # Try to surface useful error info
-        try:
-            err = resp.json()
-        except Exception:
-            err = resp.text[:2000]
-        raise RuntimeError(f"xAI API error {resp.status_code}: {err}")
+    _raise_for_status(resp, action="research")
 
     data = resp.json()
 
@@ -437,12 +599,7 @@ def create_response(
         "POST", "/responses", json_body=payload, timeout=300.0, credentials=credentials
     )
 
-    if not resp.is_success:
-        try:
-            err = resp.json()
-        except Exception:
-            err = resp.text[:2000]
-        raise RuntimeError(f"xAI API error {resp.status_code}: {err}")
+    _raise_for_status(resp, action="create_response")
 
     data = resp.json()
 
@@ -468,11 +625,6 @@ def retrieve_response(
     """
     resp = _api_request("GET", f"/responses/{response_id}", timeout=60.0, credentials=credentials)
 
-    if not resp.is_success:
-        try:
-            err = resp.json()
-        except Exception:
-            err = resp.text[:2000]
-        raise RuntimeError(f"xAI API error {resp.status_code} retrieving {response_id}: {err}")
+    _raise_for_status(resp, action=f"retrieve_response({response_id})")
 
     return resp.json()
