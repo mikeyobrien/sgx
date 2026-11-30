@@ -3,22 +3,65 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
+
+try:  # POSIX advisory locking; degrades to in-process only without it
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 
 DEFAULT_SGX_AUTH_PATH = Path.home() / ".sgx" / "auth.json"
 DEFAULT_HERMES_AUTH_PATH = Path.home() / ".hermes" / "auth.json"
 DEFAULT_GROK_AUTH_PATH = Path.home() / ".grok" / "auth.json"
 HERMES_ENV_PATH = Path.home() / ".hermes" / ".env"
+
+
+def _atomic_write_secure(path: Path, text: str) -> None:
+    """Write a secrets file atomically with 0600 from the moment it exists.
+
+    mkstemp creates the file with 0600 already, so the token is never briefly
+    world-readable the way Path.write_text() under a 0o644 umask is.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+@contextlib.contextmanager
+def _store_lock(path: Path) -> Iterator[None]:
+    """Serialize read-modify-write cycles across processes (refresh rotation)."""
+    if fcntl is None:  # pragma: no cover - Windows
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(path.suffix + ".lock"), "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 HERMES_UNUSABLE_XAI_AUTH_CODES = {
@@ -243,6 +286,16 @@ class XaiAuthStore:
         """
         self.sgx_auth_path.parent.mkdir(parents=True, exist_ok=True)
 
+        with _store_lock(self.sgx_auth_path):
+            self._save_xai_oauth_locked(tokens, base_url=base_url)
+
+    def _save_xai_oauth_locked(
+        self,
+        tokens: Dict[str, Any],
+        *,
+        base_url: Optional[str] = None,
+    ) -> None:
+        """Body of save_xai_oauth(); caller holds the store lock."""
         existing = _load_json(self.sgx_auth_path)
         providers = existing.setdefault("providers", {})
         previous = providers.get("xai-oauth")
@@ -272,7 +325,7 @@ class XaiAuthStore:
 
         providers["xai-oauth"] = entry
 
-        self.sgx_auth_path.write_text(json.dumps(existing, indent=2))
+        _atomic_write_secure(self.sgx_auth_path, json.dumps(existing, indent=2))
 
     def clear(self) -> None:
         """Remove the native sgx xai-oauth entry (or the whole file if empty after removal).
@@ -283,19 +336,20 @@ class XaiAuthStore:
         if not self.sgx_auth_path.exists():
             return
 
-        data = _load_json(self.sgx_auth_path)
-        providers = data.get("providers", {}) or {}
-        providers.pop("xai-oauth", None)
+        with _store_lock(self.sgx_auth_path):
+            data = _load_json(self.sgx_auth_path)
+            providers = data.get("providers", {}) or {}
+            providers.pop("xai-oauth", None)
 
-        if not providers and len(data) <= 1:
-            # Only had providers (now empty) or was trivial — delete the file
-            try:
-                self.sgx_auth_path.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            data["providers"] = providers
-            self.sgx_auth_path.write_text(json.dumps(data, indent=2))
+            if not providers and len(data) <= 1:
+                # Only had providers (now empty) or was trivial — delete the file
+                try:
+                    self.sgx_auth_path.unlink()
+                except FileNotFoundError:
+                    pass
+            else:
+                data["providers"] = providers
+                _atomic_write_secure(self.sgx_auth_path, json.dumps(data, indent=2))
 
 
 # Refresh a bit before the token actually dies so a slow call doesn't race it.
