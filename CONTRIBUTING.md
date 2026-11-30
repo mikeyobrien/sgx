@@ -22,6 +22,23 @@ Thanks for your interest in contributing to sgx!
 - Ensure all tests pass and `ruff` + `mypy` are clean.
 - Update documentation (especially README and command help) when behavior changes.
 
+## Releasing
+
+Releases are automated by `.github/workflows/release.yml`; publishing is triggered by a tag push.
+
+1. Bump `version` in `pyproject.toml` and `__version__` in `src/sgx/__init__.py` (they must match).
+2. Move the `## [Unreleased]` entries in `CHANGELOG.md` into a new `## [x.y.z] - YYYY-MM-DD` section.
+3. Commit, then tag and push:
+
+   ```bash
+   git tag -a vX.Y.Z -m "vX.Y.Z — <one line>"
+   git push origin main vX.Y.Z
+   ```
+
+The workflow re-runs ruff, format check, mypy and pytest, fails if the tag does not match the `pyproject.toml` version, builds the sdist/wheel, and creates the GitHub release with notes taken from that version's `CHANGELOG.md` section.
+
+To rehearse without publishing, run the **Release** workflow manually (`gh workflow run release.yml`), which defaults to `dry_run: true` — every step runs except the release itself, and the build artifacts are uploaded to the run.
+
 ## Reporting Issues
 
 Please include:
