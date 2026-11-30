@@ -11,7 +11,7 @@ import httpx
 from . import __version__
 from .auth import XaiAuthStore, get_xai_auth
 
-DEFAULT_MODEL = "grok-4.3"
+DEFAULT_MODEL = "grok-4.7"
 MULTI_AGENT_MODEL = "grok-4.20-multi-agent"
 USER_AGENT = f"sgx/{__version__} (+https://github.com/mikeyobrien/sgx)"
 
@@ -251,7 +251,7 @@ def x_search(
     if resp.status_code == 400 and "only the grok-4 family" in resp.text.lower():
         raise RuntimeError(
             f"xAI requires a Grok 4 family model for x_search. "
-            f"Current model: {chosen_model}. Use --model grok-4.3 or another Grok 4 model."
+            f"Current model: {chosen_model}. Use --model grok-4.7 or another Grok 4 model."
         )
 
     if not resp.is_success:

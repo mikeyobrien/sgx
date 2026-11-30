@@ -72,7 +72,7 @@ Do **not** run `sgx auth logout` unless the human asks — it destroys working c
 
 ### 1. Fast Search (`sgx search`)
 
-Quick, targeted retrieval from X (and optionally the web). Default model `grok-4.3`.
+Quick, targeted retrieval from X (and optionally the web). Default model `grok-4.7`.
 
 ```bash
 sgx search "query here" --count 10 --json          # --count/-c is 1..20, default 5
@@ -91,7 +91,7 @@ sgx search --prompt "recent posts about X from the last day" --json
   ```json
   {"results": [{"url": "https://x.com/...", "text": "...", "author": "@handle",
                 "created_at": "2026-10-15T15:39:20Z"}],
-   "citations": [], "model": "grok-4.3", "query": "...", "web": false, "status": "success"}
+   "citations": [], "model": "grok-4.7", "query": "...", "web": false, "status": "success"}
   ```
   In pure-X mode the duplicative `raw_text` (a copy of the results JSON) is dropped by
   default — pass `--raw` if you need it for debugging. With `--web`, the answer may be
@@ -153,7 +153,7 @@ sessions/days.
 ### 4. HTML Explainers (`--html` / `--open`)
 
 `search` and `research` accept `--html [--html-dir DIR]` to generate a standalone visual
-HTML explainer (one extra `grok-4.3` call) and `--open` to launch it in a browser.
+HTML explainer (one extra `grok-4.7` call) and `--open` to launch it in a browser.
 This is a human-facing feature — agents should skip it unless the human asks for a
 visual artifact. `--html`/`--open` cannot be combined with `--json` (structured error).
 

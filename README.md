@@ -204,7 +204,7 @@ sgx research "your question" --agents 4 --web --html
 sgx research "your question" --agents 4 --web --html --open
 ```
 
-> **Cost note:** `--html` (and `--open`, which implies it) makes an **additional billed LLM call** (`grok-4.3`) to render the visual explainer, on top of the research request itself. Skip it when you only need the text or `--json` output. The same applies to `--html`/`--open` on `sgx search`.
+> **Cost note:** `--html` (and `--open`, which implies it) makes an **additional billed LLM call** (`grok-4.7`) to render the visual explainer, on top of the research request itself. Skip it when you only need the text or `--json` output. The same applies to `--html`/`--open` on `sgx search`.
 
 ### Threads
 

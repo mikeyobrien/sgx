@@ -116,7 +116,7 @@ def parse_search_intent(nl_prompt: str) -> SearchParameters:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},
         ],
-        model="grok-4.3",
+        model="grok-4.7",
         text={
             "format": {
                 "type": "json_schema",

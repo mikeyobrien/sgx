@@ -289,7 +289,7 @@ def _register_tools(server: FastMCP) -> None:
         return result
 
     @server.tool(annotations=_WRITE)
-    async def thread_new(name: str, model: str = "grok-4.3", force: bool = False) -> dict[str, Any]:
+    async def thread_new(name: str, model: str = "grok-4.7", force: bool = False) -> dict[str, Any]:
         """Create a persistent research thread stored on the server.
 
         Threads chain xAI responses (previous_response_id) so a conversation
