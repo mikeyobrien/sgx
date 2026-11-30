@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
-from typing import NoReturn, Optional
+import sys
+from typing import Any, NoReturn, Optional
 
 import typer
 from rich import print as rprint
@@ -16,13 +19,23 @@ from . import __version__
 from .auth import XaiAuthStore, resolve_credentials
 from .auth_login import login_xai_device_oauth, login_xai_oauth
 from .client import (
+    BUILTIN_TOOLS,
+    DEFAULT_MODEL,
+    MULTI_AGENT_MODEL,
+    VALID_EFFORTS,
     create_response,
     multi_agent_research,
+    normalize_date_range,
     probe_connectivity,
     slim_search_result,
     x_search,
 )
-from .threads import ThreadNotFoundError, ThreadStorage, thread_turns
+from .threads import (
+    ThreadNameCollisionError,
+    ThreadNotFoundError,
+    ThreadStorage,
+    thread_turns,
+)
 
 import tempfile
 import webbrowser
@@ -35,14 +48,17 @@ def _handle_cli_error(
     json_output: bool = False,
     compact_json: bool = False,
     exit_code: int = 1,
+    extra: Optional[dict[str, Any]] = None,
 ) -> NoReturn:
     """Standard error handler supporting both human and machine (--json) output."""
     if json_output:
-        error_obj = {
+        error_obj: dict[str, Any] = {
             "status": "error",
             "error": str(e),
             "type": e.__class__.__name__,
         }
+        if extra:
+            error_obj.update(extra)
         if compact_json:
             typer.echo(json.dumps(error_obj, separators=(",", ":"), default=str))
         else:
@@ -50,6 +66,21 @@ def _handle_cli_error(
     else:
         rprint(f"[red]{prefix}:[/red] {e}")
     raise typer.Exit(exit_code)
+
+
+def _max_agents_cap() -> int:
+    """Operator-configurable ceiling for --agents (env: SGX_MAX_AGENTS)."""
+    try:
+        return max(1, int(os.environ.get("SGX_MAX_AGENTS", "16")))
+    except ValueError:
+        return 16
+
+
+def _effective_agents(agents: int, effort: str) -> int:
+    """Agents a run will actually use: explicit --agents, else effort's default."""
+    if agents:
+        return agents
+    return 16 if effort in ("high", "xhigh") else 4
 
 
 def _strip_code_fences(text: str) -> str:
@@ -158,9 +189,16 @@ def search(
     query: Optional[str] = typer.Argument(
         None, help="Search query for X posts (optional when using --prompt)"
     ),
-    count: int = typer.Option(5, "--count", "-c", min=1, max=20, help="Number of results (1-20)"),
+    count: Optional[int] = typer.Option(
+        None,
+        "--count",
+        "-c",
+        min=1,
+        max=20,
+        help="Number of results (1-20). Defaults to 5, or the value --prompt infers.",
+    ),
     model: Optional[str] = typer.Option(
-        None, "--model", "-m", help="Grok 4 model to use (default: grok-4.7)"
+        None, "--model", "-m", help=f"Grok 4 model to use (default: {DEFAULT_MODEL})"
     ),
     web: bool = typer.Option(
         False, "--web", "-w", help="Also enable general web search (hybrid X + web results)"
@@ -190,6 +228,11 @@ def search(
     raw: bool = typer.Option(
         False, "--raw", help="Include duplicative raw_text in output (debugging)"
     ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Show the resolved query/model/filters without calling xAI (free)",
+    ),
     html: bool = typer.Option(
         False, "--html", help="Generate a premium self-contained visual HTML explainer"
     ),
@@ -204,14 +247,21 @@ def search(
     try:
         if json_output and (html or open_browser):
             raise ValueError("--html/--open cannot be combined with --json")
+        if dry_run and prompt:
+            raise ValueError(
+                "--dry-run cannot be combined with --prompt: the prompt preparser is "
+                "itself a billed LLM call. Pass keywords instead to preview the plan."
+            )
         # --prompt / -p mode: use preparser LLM to turn natural language into structured args
         if prompt:
             from .search_preparser import parse_search_intent
 
             try:
                 parsed = parse_search_intent(prompt)
-                # Parsed values act as defaults; explicit CLI flags (non-defaults) override them
-                if count == 5:
+                # Parsed values act as defaults; explicit CLI flags always win.
+                # count is Optional so an explicit --count 5 is not mistaken
+                # for "the default" and clobbered by the preparser.
+                if count is None:
                     count = parsed.count
                 if after is None:
                     after = parsed.after
@@ -236,10 +286,42 @@ def search(
         if not query or not str(query).strip():
             raise ValueError("Search query is required unless --prompt supplies one.")
         query_text = str(query).strip()
+        effective_count = count if count is not None else 5
+
+        if dry_run:
+            after, before = normalize_date_range(after, before)
+            plan = {
+                "status": "success",
+                "dry_run": True,
+                "query": query_text,
+                "count": effective_count,
+                "model": model or DEFAULT_MODEL,
+                "web": web,
+                "full": full,
+                "after": after,
+                "before": before,
+                "estimated_cost": "one billed xAI request (x_search)",
+            }
+            if json_output:
+                typer.echo(json.dumps(plan, indent=2, ensure_ascii=False))
+                return
+            rprint("[bold]Dry run[/bold] — no xAI call made")
+            rprint(f"  query:  {query_text}")
+            rprint(f"  count:  {effective_count}")
+            rprint(f"  model:  {model or DEFAULT_MODEL}")
+            rprint(f"  web:    {web}   full: {full}")
+            rprint(f"  after:  {after or '-'}   before: {before or '-'}")
+            return
 
         result = slim_search_result(
             x_search(
-                query_text, count=count, model=model, web=web, full=full, after=after, before=before
+                query_text,
+                count=effective_count,
+                model=model,
+                web=web,
+                full=full,
+                after=after,
+                before=before,
             ),
             include_raw=raw,
         )
@@ -350,6 +432,11 @@ def research(
     raw: bool = typer.Option(
         False, "--raw", help="Include the full raw API response in output (debugging)"
     ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Show the resolved effort/tools/model without calling xAI (free)",
+    ),
     html: bool = typer.Option(
         False, "--html", help="Generate a premium self-contained visual HTML explainer"
     ),
@@ -388,7 +475,21 @@ def research(
                 raise ValueError("--agents only supports 4 or 16")
 
             if effort != "low":
-                rprint(f"[yellow]Note:[/yellow] --agents {agents} overrides --effort {effort}")
+                # stderr: stdout must stay parseable under --json
+                Console(stderr=True).print(
+                    f"[yellow]Note:[/yellow] --agents {agents} overrides --effort {effort}"
+                )
+
+        # Operational guard: an agent looping on research can burn quota fast.
+        # The cap is checked against the agents the run will really use, so
+        # "--effort high" cannot bypass it by leaving --agents unset.
+        effective_agents = _effective_agents(agents, final_effort)
+        max_agents = _max_agents_cap()
+        if effective_agents > max_agents:
+            raise ValueError(
+                f"This run would use {effective_agents} agents, above "
+                f"SGX_MAX_AGENTS={max_agents}. Raise SGX_MAX_AGENTS or use --agents 4."
+            )
 
         if no_tools:
             tool_list = []
@@ -397,6 +498,34 @@ def research(
 
             if web and "web_search" not in tool_list:
                 tool_list.append("web_search")
+
+        if dry_run:
+            # A dry run must still catch bad input: otherwise it "succeeds" for
+            # a command that would fail after a long, billed run.
+            if final_effort not in VALID_EFFORTS:
+                raise ValueError(f"effort must be one of {sorted(VALID_EFFORTS)}")
+            unknown = sorted(set(tool_list) - BUILTIN_TOOLS)
+            if unknown:
+                raise ValueError(f"Unknown tool(s) {unknown}. Supported: {sorted(BUILTIN_TOOLS)}")
+            plan = {
+                "status": "success",
+                "dry_run": True,
+                "query": query,
+                "effort": final_effort,
+                "agents": effective_agents,
+                "tools": tool_list,
+                "model": MULTI_AGENT_MODEL,
+                "estimated_cost": "multi-agent run; ~110-150k input tokens and 12-14 tool calls at 4 agents",
+            }
+            if json_output:
+                typer.echo(json.dumps(plan, indent=2, ensure_ascii=False))
+                return
+            rprint("[bold]Dry run[/bold] — no xAI call made")
+            rprint(f"  query:  {query}")
+            rprint(f"  effort: {final_effort}   agents: {plan['agents']}")
+            rprint(f"  tools:  {', '.join(tool_list) or 'none'}")
+            rprint(f"  model:  {MULTI_AGENT_MODEL}")
+            return
 
         result = multi_agent_research(
             query,
@@ -481,16 +610,18 @@ def doctor(
         base = creds["base_url"]
         diagnostics = creds.get("diagnostics", [])
 
-        api_key = str(creds["api_key"])
-        masked_key = f"{api_key[:8]}...{api_key[-4:]}" if len(api_key) > 12 else "***"
+        masked_key = _mask_token(str(creds["api_key"]))
 
         # Real probe in BOTH modes: --json consumers (agent preflight) must
         # not get ready=true for a token the API would reject.
         connectivity = probe_connectivity()
+        ready = bool(connectivity.get("ok"))
 
         if json_output:
             result = {
-                "status": "success",
+                # An unready doctor is a failure, not a success: agents branch
+                # on the exit code before they parse fields.
+                "status": "success" if ready else "error",
                 "credentials": {
                     "provider": provider,
                     "source": source,
@@ -499,9 +630,13 @@ def doctor(
                 },
                 "diagnostics": diagnostics,
                 "connectivity": connectivity,
-                "ready": bool(connectivity.get("ok")),
+                "ready": ready,
             }
+            if not ready:
+                result["error"] = str(connectivity.get("detail") or "xAI API not reachable")
             typer.echo(json.dumps(result, indent=2, default=str))
+            if not ready:
+                raise typer.Exit(1)
             return
 
         table = Table(title="sgx doctor — credential status")
@@ -526,15 +661,24 @@ def doctor(
             rprint("\n[yellow]Using classic XAI_API_KEY (still works for search)[/yellow]")
 
         rprint("\nTrying a tiny connectivity check against the xAI API...")
-        if connectivity.get("ok"):
+        if ready:
             rprint(f"[green]✓ {connectivity['detail']}[/green]")
         elif connectivity.get("status_code") in (401, 403):
             rprint(f"[red]✗ {connectivity['detail']}[/red]")
         else:
             rprint(f"[yellow]Connectivity check: {connectivity['detail']}[/yellow]")
 
+        if not ready:
+            raise typer.Exit(1)
+
+    except typer.Exit:
+        # typer.Exit subclasses RuntimeError; re-raise before the error handlers
+        # so the ready=false exit code is not rewritten as an error payload.
+        raise
     except RuntimeError as e:
         _handle_cli_error(e, "Credential problem", json_output=json_output)
+    except Exception as e:
+        _handle_cli_error(e, "Unexpected error", json_output=json_output, exit_code=2)
 
 
 # =============================================================================
@@ -567,6 +711,8 @@ def thread_new(
 
         rprint(f"[green]Created thread[/green] '{name}' (model: {model})")
         rprint("Use: sgx thread send " + name + ' "your first message"')
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
     except Exception as e:
         _handle_cli_error(e, "Error creating thread", json_output=json_output)
 
@@ -583,64 +729,59 @@ def thread_send(
     """Send a message to a persistent thread (continues the conversation)."""
     storage = ThreadStorage()
 
+    tools = ["web_search", "x_search"] if web else None
+
     try:
-        thread = storage.load(name)
-    except ThreadNotFoundError:
-        if json_output:
-            typer.echo(
-                json.dumps(
-                    {
-                        "status": "error",
-                        "error": f"Thread '{name}' not found",
-                        "suggestion": f"sgx thread new {name}",
-                    },
-                    indent=2,
-                )
+        # Hold the thread lock across load -> create_response -> append: two
+        # concurrent sends otherwise read the same previous_response_id and
+        # branch the conversation (one turn silently vanishes from context).
+        with storage.locked(name):
+            thread = storage.load(name)
+            previous_id = thread.response_ids[-1] if thread.response_ids else None
+            result = create_response(
+                input=[{"role": "user", "content": message}],
+                model=thread.model,
+                previous_response_id=previous_id,
+                tools=tools,
             )
-            raise typer.Exit(1)
-        rprint(f"[red]Thread '{name}' not found.[/red] Use 'sgx thread new {name}' first.")
-        raise typer.Exit(1)
-
-    previous_id = thread.response_ids[-1] if thread.response_ids else None
-
-    tools = None
-    if web:
-        tools = ["web_search", "x_search"]
-
-    try:
-        result = create_response(
-            input=[{"role": "user", "content": message}],
-            model=thread.model,
-            previous_response_id=previous_id,
-            tools=tools,
+            new_id = result.get("id")
+            output = result.get("output_text", "").strip()
+            if new_id:
+                # Persist the turn text locally: the retrieve endpoint does not
+                # return user input, so this is the only durable transcript.
+                storage.append_response_unlocked(name, new_id, user=message, grok=output)
+            model = thread.model
+    except ThreadNotFoundError as e:
+        _handle_cli_error(
+            e,
+            "Thread not found",
+            json_output=json_output,
+            extra={"suggestion": f"sgx thread new {name}"},
         )
-
-        new_id = result.get("id")
-        output = result.get("output_text", "").strip()
-        if new_id:
-            # Persist the turn text locally: the retrieve endpoint does not
-            # return user input, so this is the only durable transcript.
-            storage.append_response(name, new_id, user=message, grok=output)
-
-        if json_output:
-            response_data = {
-                "status": "success",
-                "thread": name,
-                "response_id": new_id,
-                "output_text": output,
-                "model": thread.model,
-            }
-            typer.echo(json.dumps(response_data, indent=2, default=str))
-            return
-
-        if output:
-            rprint(f"[bold]Thread:[/bold] {name}\n")
-            rprint(output)
-        else:
-            rprint("[yellow]No response text returned.[/yellow]")
-
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
     except Exception as e:
         _handle_cli_error(e, "Error sending to thread", json_output=json_output)
+        return
+
+    if json_output:
+        response_data = {
+            "status": "success",
+            "thread": name,
+            "response_id": new_id,
+            "output_text": output,
+            "model": model,
+            # Billed-token accounting for this turn (was silently dropped).
+            "usage": result.get("usage", {}) or {},
+        }
+        typer.echo(json.dumps(response_data, indent=2, default=str))
+        return
+
+    if output:
+        rprint(f"[bold]Thread:[/bold] {name}\n")
+        rprint(output)
+    else:
+        rprint("[yellow]No response text returned.[/yellow]")
 
 
 @thread_app.command("list")
@@ -652,15 +793,20 @@ def thread_list(
     threads = storage.list()
 
     if json_output:
-        result = [
-            {
-                "name": t.name,
-                "model": t.model,
-                "message_count": len(t.response_ids),
-                "last_used": t.last_used,
-            }
-            for t in threads
-        ]
+        # Same envelope as every other command (was a bare array, which forced
+        # clients to special-case it).
+        result = {
+            "status": "success",
+            "threads": [
+                {
+                    "name": t.name,
+                    "model": t.model,
+                    "message_count": len(t.response_ids),
+                    "last_used": t.last_used,
+                }
+                for t in threads
+            ],
+        }
         typer.echo(json.dumps(result, indent=2, default=str))
         return
 
@@ -693,14 +839,10 @@ def thread_show(
 
     try:
         thread = storage.load(name)
-    except ThreadNotFoundError:
-        if json_output:
-            typer.echo(
-                json.dumps({"status": "error", "error": f"Thread '{name}' not found"}, indent=2)
-            )
-            raise typer.Exit(1)
-        rprint(f"[red]Thread '{name}' not found.[/red]")
-        raise typer.Exit(1)
+    except ThreadNotFoundError as e:
+        _handle_cli_error(e, "Thread not found", json_output=json_output)
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
 
     if json_output:
         turns = thread_turns(thread, limit)
@@ -741,6 +883,27 @@ def thread_show(
         )
 
 
+@thread_app.command("delete")
+def thread_delete(
+    name: str = typer.Argument(..., help="Name of the thread to delete"),
+    json_output: bool = typer.Option(False, "--json", "-j", help="Emit machine-readable JSON only"),
+):
+    """Delete a thread and its stored history (irreversible)."""
+    storage = ThreadStorage()
+    try:
+        storage.delete(name)
+        if json_output:
+            typer.echo(json.dumps({"status": "success", "thread": name, "deleted": True}, indent=2))
+            return
+        rprint(f"[green]Deleted thread[/green] '{name}'")
+    except ThreadNotFoundError as e:
+        _handle_cli_error(e, "Thread not found", json_output=json_output)
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
+    except Exception as e:
+        _handle_cli_error(e, "Error deleting thread", json_output=json_output)
+
+
 # =============================================================================
 # Auth Commands (credential management)
 # =============================================================================
@@ -757,16 +920,18 @@ def auth_status(
         creds = resolve_credentials()
         provider = creds["provider"]
         base = creds["base_url"]
-        masked = creds["api_key"][:8] + "..." + creds["api_key"][-4:]
+        masked = _mask_token(str(creds["api_key"]))
 
         if json_output:
             result = {
                 "status": "success",
                 "credentials": {
                     "provider": provider,
+                    "source": creds.get("source", provider),
                     "base_url": base,
                     "api_key_masked": masked,
                 },
+                "diagnostics": creds.get("diagnostics", []),
             }
             typer.echo(json.dumps(result, indent=2, default=str))
             return
@@ -943,6 +1108,11 @@ def auth_login(
         "--no-browser",
         help="Print the authorization URL but do not open a browser automatically",
     ),
+    import_grok_cli: bool = typer.Option(
+        False,
+        "--import-grok-cli",
+        help="Import credentials from the official Grok CLI (~/.grok/auth.json) without prompting",
+    ),
     timeout: float = typer.Option(
         180.0, "--timeout", "-t", help="Seconds to wait for the browser callback"
     ),
@@ -955,14 +1125,28 @@ def auth_login(
     """
     store = XaiAuthStore()
 
-    # Check for existing official Grok CLI credentials first (best UX)
+    # Check for existing official Grok CLI credentials first (best UX).
+    # Under --json there is no human to answer a confirm(), so importing is
+    # opt-in via --import-grok-cli and the flow never blocks on a prompt.
     grok_creds = store.load_grok_cli_xai_oauth()
+    if import_grok_cli and not grok_creds:
+        # Explicitly asked for a non-interactive import: falling through to the
+        # browser flow here would block a scripted caller for up to --timeout.
+        _handle_cli_error(
+            RuntimeError("No official Grok CLI credentials found in ~/.grok/auth.json"),
+            "Failed to import Grok CLI credentials",
+            json_output=json_output,
+        )
     if grok_creds:
-        if typer.confirm(
-            "Found existing official Grok CLI credentials in ~/.grok/auth.json. "
-            "Use them instead of opening a new xAI OAuth login?",
-            default=True,
-        ):
+        use_grok_creds = import_grok_cli or (
+            not json_output
+            and typer.confirm(
+                "Found existing official Grok CLI credentials in ~/.grok/auth.json. "
+                "Use them instead of opening a new xAI OAuth login?",
+                default=True,
+            )
+        )
+        if use_grok_creds:
             try:
                 # Import them into our native store
                 tokens = {
@@ -992,16 +1176,18 @@ def auth_login(
                     e, "Failed to import Grok CLI credentials", json_output=json_output
                 )
 
-    # Normal full login flow
+    # Normal full login flow. login_xai_oauth prints progress on stdout, so
+    # under --json it is redirected to stderr to keep stdout parseable.
     try:
-        result = login_xai_oauth(
-            store=store,
-            open_browser=not no_browser,
-            timeout_seconds=timeout,
-        )
+        with contextlib.redirect_stdout(sys.stderr) if json_output else contextlib.nullcontext():
+            result = login_xai_oauth(
+                store=store,
+                open_browser=not no_browser,
+                timeout_seconds=timeout,
+            )
 
         if json_output:
-            masked = result["api_key"][:8] + "..." + result["api_key"][-4:]
+            masked = _mask_token(str(result["api_key"]))
             typer.echo(
                 json.dumps(
                     {
@@ -1017,7 +1203,7 @@ def auth_login(
 
         rprint("[green]✓ Login successful![/green]")
         rprint(f"Active provider: [bold]{result['provider']}[/bold]")
-        masked = result["api_key"][:8] + "..." + result["api_key"][-4:]
+        masked = _mask_token(str(result["api_key"]))
         rprint(f"Token (masked): {masked}")
         rprint(
             "\nYou can now run [bold]sgx search[/bold], [bold]sgx research[/bold], etc. without any environment variables."
@@ -1056,15 +1242,20 @@ def mcp_serve(
     """Run sgx as an MCP server (tools: x_search, research, threads, sgx_status).
 
     Remote mode (`--transport http`) requires SGX_MCP_PASSWORD for OAuth so the
-    server can be added to Muse as a custom connector. See docs/remote-mcp.md.
-    Requires the `mcp` extra: uv sync --extra mcp (or uvx --from 'sgx[mcp]').
+    server can be added to Claude (claude.ai, Desktop, Code) as a custom
+    connector. See docs/remote-mcp.md.
+    Requires the `mcp` extra: uv sync --extra mcp, or install it directly with
+    uv tool install 'sgx[mcp] @ git+https://github.com/mikeyobrien/sgx'.
     """
     try:
         from .mcp_server import McpConfig, run as run_mcp
     except ImportError as e:
-        rprint(
-            "[red]MCP support is not installed.[/red] Install the extra: "
-            "uv sync --extra mcp  (or uvx --from 'sgx[mcp]' sgx mcp ...)"
+        # Plain echo: rich would swallow the "[mcp]" extra name as markup.
+        typer.echo(
+            "MCP support is not installed. Install the extra: "
+            "uv sync --extra mcp  (or: uv tool install "
+            "'sgx[mcp] @ git+https://github.com/mikeyobrien/sgx')",
+            err=True,
         )
         rprint(f"[dim]{e}[/dim]")
         raise typer.Exit(1)

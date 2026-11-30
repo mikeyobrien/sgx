@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import date
 from typing import Any, Optional
+
+from .client import DEFAULT_MODEL
 
 
 @dataclass
@@ -18,14 +21,10 @@ class SearchParameters:
     web: bool = False
     full: bool = False
 
-    # Future expansion (kept for schema stability)
-    allowed_x_handles: list[str] = field(default_factory=list)
-    excluded_x_handles: list[str] = field(default_factory=list)
-    enable_image_understanding: bool = False
-    enable_video_understanding: bool = False
 
-
-# JSON Schema used for strict structured output from the preparser LLM
+# JSON Schema used for strict structured output from the preparser LLM.
+# Only fields the CLI actually honours are declared: every extra property is
+# tokens the model must emit and a field a caller can silently lose.
 SEARCH_PARAMETERS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -57,24 +56,6 @@ SEARCH_PARAMETERS_SCHEMA: dict[str, Any] = {
             "type": "boolean",
             "description": "Whether the user wants the full original text of posts (instead of truncated).",
         },
-        "allowed_x_handles": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Optional list of X handles to restrict results to.",
-        },
-        "excluded_x_handles": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Optional list of X handles to exclude from results.",
-        },
-        "enable_image_understanding": {
-            "type": "boolean",
-            "description": "Whether to enable image analysis on returned posts.",
-        },
-        "enable_video_understanding": {
-            "type": "boolean",
-            "description": "Whether to enable video analysis on returned posts.",
-        },
     },
 }
 
@@ -89,18 +70,26 @@ Rules:
 - Normalize any date references ("last week", "yesterday", "March 2025", "past month") into strict YYYY-MM-DD for after/before when possible. If you cannot determine an exact date, leave after/before as null.
 - Only set "web": true if the user explicitly asks for web results or general web information in addition to X posts.
 - Only set "full": true if the user specifically wants the complete original post text.
-- Be conservative with handle lists — only include them if the user clearly names specific accounts.
 - If the request is ambiguous, make the best reasonable guess for query and leave optional fields as null/false.
 - Output MUST be a single JSON object matching the schema. Nothing else.
 """
+
+
+def _clean_date(value: Any) -> Optional[str]:
+    """Keep only real ISO dates; the preparser is an LLM and does hallucinate them."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        return None
 
 
 def parse_search_intent(nl_prompt: str) -> SearchParameters:
     """
     Use a structured LLM call to turn a natural language search request into SearchParameters.
     """
-    from datetime import date
-
+    # Imported lazily: callers patch sgx.client.create_response to stub the call.
     from .client import create_response
 
     # Relative dates ("last week", "yesterday") can only be normalized
@@ -116,7 +105,7 @@ def parse_search_intent(nl_prompt: str) -> SearchParameters:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},
         ],
-        model="grok-4.7",
+        model=DEFAULT_MODEL,
         text={
             "format": {
                 "type": "json_schema",
@@ -140,15 +129,17 @@ def parse_search_intent(nl_prompt: str) -> SearchParameters:
     if not isinstance(data, dict) or "query" not in data:
         raise RuntimeError(f"Preparser output missing required 'query' field: {data}")
 
+    raw_count = data.get("count", 5)
+    try:
+        count = int(raw_count)
+    except (TypeError, ValueError):
+        count = 5
+
     return SearchParameters(
-        query=data["query"],
-        count=data.get("count", 5),
-        after=data.get("after"),
-        before=data.get("before"),
-        web=data.get("web", False),
-        full=data.get("full", False),
-        allowed_x_handles=data.get("allowed_x_handles", []),
-        excluded_x_handles=data.get("excluded_x_handles", []),
-        enable_image_understanding=data.get("enable_image_understanding", False),
-        enable_video_understanding=data.get("enable_video_understanding", False),
+        query=str(data["query"]),
+        count=max(1, min(count, 20)),
+        after=_clean_date(data.get("after")),
+        before=_clean_date(data.get("before")),
+        web=bool(data.get("web", False)),
+        full=bool(data.get("full", False)),
     )

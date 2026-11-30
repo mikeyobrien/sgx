@@ -1,12 +1,13 @@
 # ABOUTME: GitHub Actions CI for sgx — runs tests, lint, and type checking on every push and PR
+# ABOUTME: Second job proves the base install works without the optional `mcp` extra
 
 name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
 
 jobs:
   test:
@@ -16,24 +17,65 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Install uv
-      uses: astral-sh/setup-uv@v5
-      with:
-        enable-cache: true
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
-    - name: Set up Python ${{ matrix.python-version }}
-      run: uv python install ${{ matrix.python-version }}
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
 
-    - name: Install dependencies
-      run: uv sync --python ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: uv sync --python ${{ matrix.python-version }}
 
-    - name: Run ruff (lint + format check)
-      run: uv run --python ${{ matrix.python-version }} ruff check . && uv run --python ${{ matrix.python-version }} ruff format --check .
+      - name: Run ruff (lint + format check)
+        run: uv run --python ${{ matrix.python-version }} ruff check . && uv run --python ${{ matrix.python-version }} ruff format --check .
 
-    - name: Run mypy
-      run: uv run --python ${{ matrix.python-version }} mypy src/sgx
+      - name: Run mypy
+        run: uv run --python ${{ matrix.python-version }} mypy src/sgx
 
-    - name: Run tests
-      run: uv run --python ${{ matrix.python-version }} pytest
+      - name: Run tests
+        run: uv run --python ${{ matrix.python-version }} pytest
+
+  base-install:
+    # A plain runtime install must work: only the `mcp` extra may pull in mcp,
+    # and `sgx mcp` must fail with an install hint instead of a traceback.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install runtime dependencies only
+        run: uv sync --no-dev
+
+      - name: Assert mcp is not installed without the extra
+        run: |
+          set -euo pipefail
+          if uv run --no-dev --no-sync python -c "import mcp" 2>/dev/null; then
+            echo "::error::mcp is present in the base environment; it must stay an extra"
+            exit 1
+          fi
+
+      - name: Smoke test the base CLI
+        run: |
+          set -euo pipefail
+          uv run --no-dev --no-sync sgx --version
+          uv run --no-dev --no-sync sgx search --help > /dev/null
+          uv run --no-dev --no-sync sgx thread --help > /dev/null
+
+      - name: sgx mcp fails cleanly without the extra
+        run: |
+          set -euo pipefail
+          set +e
+          output="$(uv run --no-dev --no-sync sgx mcp 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          test "$status" -eq 1
+          grep -q "MCP support is not installed" <<< "$output"

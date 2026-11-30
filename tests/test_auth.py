@@ -819,3 +819,52 @@ def test_resolve_hermes_xai_does_not_leak_sys_path_on_failure(monkeypatch, tmp_p
 
     assert result is None
     assert before == after
+
+
+# --- Credential-store hardening ---
+
+
+def _isolated_store(tmp_path):
+    from sgx.auth import XaiAuthStore
+
+    return XaiAuthStore(
+        sgx_auth_path=tmp_path / "auth.json",
+        hermes_auth_path=tmp_path / "hermes.json",
+        grok_auth_path=tmp_path / "grok.json",
+    )
+
+
+def test_saved_credentials_are_private(tmp_path):
+    store = _isolated_store(tmp_path)
+    store.save_xai_oauth({"access_token": "***", "refresh_token": "***"})
+
+    assert (tmp_path / "auth.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_refresh_skips_when_another_process_already_rotated(tmp_path, monkeypatch):
+    """A rotating refresh token must be spent at most once."""
+    import json
+
+    import sgx.auth_login as auth_login
+
+    store = _isolated_store(tmp_path)
+    (tmp_path / "auth.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "xai-oauth": {
+                        "access_token": "fresh-token",
+                        "refresh_token": "***",
+                        "base_url": "https://api.x.ai/v1",
+                    }
+                }
+            }
+        )
+    )
+
+    def explode(**kwargs):
+        raise AssertionError("refresh token must not be spent twice")
+
+    monkeypatch.setattr(auth_login, "refresh_xai_tokens", explode)
+
+    assert store.refresh_sgx_access_token(stale_access_token="stale-token") is True

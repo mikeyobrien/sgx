@@ -208,18 +208,31 @@ sgx research "your question" --agents 4 --web --html --open
 
 ### Threads
 
-- `sgx thread new <name>`
+- `sgx thread new <name> [--force]`
 - `sgx thread send <name> "message" [--web]`
-- `sgx thread list`
+- `sgx thread list` — `--json` returns `{"status": "success", "threads": [...]}`
 - `sgx thread show <name> [--limit N]`
+- `sgx thread delete <name>` — irreversible; there is no undo
 
 Example:
 ```bash
 sgx thread new project --json
 sgx thread send project "next step..." --json
+sgx thread delete project --json
 ```
 
-All commands support `--json`.
+All commands support `--json`. Every response reports `"usage"` where the API
+returns it, so callers can see billed tokens without a separate billing view.
+
+### Cost guardrails
+
+- `sgx search --dry-run` / `sgx research --dry-run` print the resolved
+  query, model, filters and tools **without** calling xAI (free).
+- `SGX_MAX_AGENTS` (default `16`) caps `--agents`; set it to `4` on a shared
+  box to make the expensive tier opt-in.
+- Over MCP: `SGX_MCP_MAX_CONCURRENT_RESEARCH` (default `1`) bounds simultaneous
+  research runs and `SGX_MCP_RESEARCH_TIMEOUT` (default `240`) keeps a run under
+  the client's tool-call cutoff.
 
 ---
 
@@ -249,7 +262,7 @@ Local stdio mode (`sgx mcp`) works too for same-machine MCP clients.
 
 - Stable `--json` output on every command
 - Structured error responses
-- `--html --open` to turn research into beautiful, self-contained visual HTML explainers (powered by a Nico Preme-style visual explainer prompt). Note: `--html`/`--open` makes an extra billed `grok-4.3` LLM call to render the explainer.
+- `--html --open` to turn research into beautiful, self-contained visual HTML explainers (powered by a Nico Preme-style visual explainer prompt). Note: `--html`/`--open` makes an extra billed `grok-4.7` LLM call to render the explainer.
 
 ### Recommended: Load the official skill
 
@@ -302,6 +315,18 @@ Your Terminal / Other Agents
 
 **Thread history feels truncated**
 - Use `sgx thread show <name> --limit 20` (default is 10).
+
+**`sgx doctor` exits non-zero**
+- That is the contract: `ready: false` (token rejected, no network) exits `1` so
+  scripts and agents can gate on it. Fix credentials, then re-run.
+
+**"Too many failed attempts" on the MCP consent page**
+- Ten failures per client address, and thirty globally per ten minutes. Restart
+  the service or wait out the window.
+
+**Rate limits and 5xx**
+- 429/502/503/504 are retried with backoff (honouring `Retry-After`); POSTs only
+  retry 429 because a 5xx may already have been processed and billed.
 
 ---
 

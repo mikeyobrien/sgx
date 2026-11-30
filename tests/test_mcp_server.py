@@ -13,7 +13,7 @@ from sgx.mcp_server import McpConfig, build_server
 
 
 def run(coro):
-    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def test_http_requires_password():
@@ -51,6 +51,7 @@ def test_tool_registry(server):
         "thread_send",
         "thread_list",
         "thread_show",
+        "thread_delete",
     }
 
 
@@ -183,3 +184,31 @@ def test_sgx_status_reports_unchecked_connectivity(monkeypatch, server):
     )
     result = _call(server, "sgx_status", {})
     assert result["connectivity_checked"] is False  # #3: resolution != acceptance
+
+
+def test_thread_delete_is_marked_destructive(server):
+    tools = run(server.list_tools())
+    tool = next(t for t in tools if t.name == "thread_delete")
+    assert tool.annotations.destructiveHint is True
+
+
+def test_research_helpers_clamp_hostile_env(monkeypatch):
+    monkeypatch.setenv("SGX_MCP_RESEARCH_TIMEOUT", "0")
+    assert mcp_server._research_timeout_seconds() == 240.0
+    monkeypatch.setenv("SGX_MCP_RESEARCH_TIMEOUT", "nan")
+    assert mcp_server._research_timeout_seconds() == 240.0
+    monkeypatch.setenv("SGX_MCP_RESEARCH_TIMEOUT", "90")
+    assert mcp_server._research_timeout_seconds() == 90.0
+    monkeypatch.setenv("SGX_MCP_RESEARCH_TIMEOUT", "1e9")
+    assert mcp_server._research_timeout_seconds() == 1e9
+    monkeypatch.setenv("SGX_MAX_AGENTS", "4")
+    assert mcp_server._max_agents_cap() == 4
+
+
+def test_research_rejects_more_agents_than_the_cap(server, monkeypatch):
+    monkeypatch.setenv("SGX_MAX_AGENTS", "4")
+
+    with pytest.raises(Exception) as excinfo:
+        run(server.call_tool("research", {"question": "q", "agents": 16}))
+
+    assert "SGX_MAX_AGENTS" in str(excinfo.value)

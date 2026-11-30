@@ -19,7 +19,8 @@ All behavior below was verified live against sgx 0.3.0 with real credentials.
 2. **Branch on the exit code first**, then parse JSON (see Error Handling — the JSON
    error shape is *not* universal).
 3. **Preflight before spending quota**: run `sgx doctor --json` and require
-   `"ready": true` (MCP equivalent: `sgx_status`).
+   `"ready": true`. `doctor` now exits `1` when not ready, so `doctor && search`
+   is a valid one-liner (MCP equivalent: `sgx_status`).
 4. **Use generous timeouts**: search/thread calls can take ~60s; `research` routinely
    takes minutes. Run research in the background; never fire research calls in parallel.
 
@@ -75,7 +76,9 @@ Do **not** run `sgx auth logout` unless the human asks — it destroys working c
 Quick, targeted retrieval from X (and optionally the web). Default model `grok-4.7`.
 
 ```bash
-sgx search "query here" --count 10 --json          # --count/-c is 1..20, default 5
+sgx search "q" --dry-run --json            # free: resolved query/model/filters, no API call
+sgx research "q" --dry-run --json           # free: effort/agents/tools/model
+sgx search "q" --count 10 --json          # --count/-c is 1..20, default 5
 sgx search "query" --web --json                    # hybrid X + web
 sgx search "query" --full --json                   # full post text (default truncates)
 sgx search "query" --after 2026-10-01 --before 2026-10-15 --json
@@ -145,7 +148,8 @@ sgx thread send research-project "..." --web --json   # augment one turn with we
   user input), so history is reliable for turns sent with current sgx. For legacy
   turns sent before this was stored, Grok's text is recovered from the API but `user`
   is `""` — that's expected, not an error.
-- There is no delete command; removing `~/.sgx/threads/<name>.json` deletes a thread.
+- `sgx thread delete <name>` removes a thread and its history (irreversible).
+  Over MCP it is `thread_delete`.
 
 **When to use:** multi-step investigations, durable agent memory, work spanning
 sessions/days.
@@ -205,9 +209,9 @@ The reliable agent protocol:
 
 1. Check the exit code. Non-zero ⇒ failure; parse the JSON error if present, else
    treat combined output as the error message (defensive fallback for ancient builds).
-2. On exit 0, parse stdout as JSON. Successes include `"status": "success"`
-   (exception: `thread list --json` returns a bare array via CLI, `{threads: [...]}`
-   via MCP).
+2. On exit 0, parse stdout as JSON. **Every** command now uses one envelope:
+   `{"status": "success", ...}`. `thread list` includes `threads: [...]`
+   (CLI and MCP agree).
 3. Warnings (e.g. preparser fallback) go to stderr, so `--json` stdout stays parseable.
 
 Over MCP, check `isError` on every tool result instead.

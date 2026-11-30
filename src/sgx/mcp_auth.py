@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import html
 import json
@@ -40,6 +41,10 @@ _PENDING_TTL_SECONDS = 600
 # failed-attempt counter per source key is enough to blunt password guessing.
 _MAX_FAILED_LOGINS = 10
 _FAILED_LOGIN_WINDOW_SECONDS = 600
+# Second layer: a botnet behind rotating addresses still trips this.
+_MAX_GLOBAL_FAILED_LOGINS = 30
+# Unauthenticated DCR is required for connectors, so bound what it can create.
+_MAX_CLIENTS = 50
 
 
 def _hash(token: str) -> str:
@@ -80,6 +85,7 @@ class SgxOAuthProvider(
         self._pending: dict[str, dict[str, Any]] = {}
         self._codes: dict[str, AuthorizationCode] = {}
         self._failed_logins: dict[str, list[float]] = {}
+        self._global_failures: list[float] = []
         self._data: dict[str, Any] = self._load()
 
     # ------------------------------------------------------------------ #
@@ -93,20 +99,31 @@ class SgxOAuthProvider(
                 data.setdefault("clients", {})
                 data.setdefault("access_tokens", {})
                 data.setdefault("refresh_tokens", {})
+                data.setdefault("client_registered_at", {})
                 return data
         except Exception:
             pass
-        return {"clients": {}, "access_tokens": {}, "refresh_tokens": {}}
+        return {
+            "clients": {},
+            "access_tokens": {},
+            "refresh_tokens": {},
+            "client_registered_at": {},
+        }
 
     def _save(self) -> None:
         self._store_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._store_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._data, indent=2))
+        # O_EXCL + 0600 from creation: the temp file is never briefly readable.
+        unique = f".{self._store_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        tmp = self._store_path.parent / unique
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(self._store_path)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(self._data, handle, indent=2)
+            tmp.replace(self._store_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def _prune_expired(self) -> None:
         now = time.time()
@@ -141,18 +158,45 @@ class SgxOAuthProvider(
         if not client_info.client_id:
             raise ValueError("No client_id provided")
         with self._lock:
-            self._data["clients"][client_info.client_id] = json.loads(client_info.model_dump_json())
+            clients = self._data["clients"]
+            registered = self._data.setdefault("client_registered_at", {})
+            client_id = client_info.client_id
+            if client_id not in clients and len(clients) >= _MAX_CLIENTS:
+                # DCR is unauthenticated, so an eviction policy that drops live
+                # tokens would let anyone log the operator out by spraying
+                # /register. Only idle registrations (no live tokens) are
+                # evictable; if there are none, refuse the registration.
+                # Expired tokens must not make a client look active forever.
+                self._prune_expired()
+                active = {v.get("client_id") for v in self._data["access_tokens"].values()} | {
+                    v.get("client_id") for v in self._data["refresh_tokens"].values()
+                }
+                idle = [cid for cid in clients if cid not in active]
+                if not idle:
+                    raise HTTPException(
+                        429,
+                        f"{_MAX_CLIENTS} clients are registered and all hold active tokens; "
+                        "revoke one before registering another.",
+                    )
+                oldest_id = min(idle, key=lambda cid: registered.get(cid, 0))
+                clients.pop(oldest_id, None)
+                registered.pop(oldest_id, None)
+            clients[client_id] = json.loads(client_info.model_dump_json())
+            registered[client_id] = time.time()
             self._save()
 
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
-        state = params.state or secrets.token_hex(16)
+        # Server-generated login id. The client-supplied `state` is only echoed
+        # back at the end — using it as the storage key let a second authorize()
+        # call overwrite (fixate) an in-flight login.
+        login_id = secrets.token_urlsafe(24)
         with self._lock:
             # Drop stale pending logins opportunistically.
             now = time.time()
             self._pending = {k: v for k, v in self._pending.items() if v["expires_at"] > now}
-            self._pending[state] = {
+            self._pending[login_id] = {
                 "client_id": client.client_id,
                 "client_name": client.client_name,
                 "redirect_uri": str(params.redirect_uri),
@@ -160,9 +204,11 @@ class SgxOAuthProvider(
                 "code_challenge": params.code_challenge,
                 "scopes": list(params.scopes or []),
                 "resource": params.resource,
+                # Echoed verbatim to the client; never trusted as a lookup key.
+                "client_state": params.state or "",
                 "expires_at": now + _PENDING_TTL_SECONDS,
             }
-        return f"{self._issuer_url}/login?state={state}"
+        return f"{self._issuer_url}/login?login={login_id}"
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
@@ -298,15 +344,15 @@ class SgxOAuthProvider(
     # Operator login / consent pages
     # ------------------------------------------------------------------ #
 
-    def _get_pending(self, state: str) -> dict[str, Any]:
+    def _get_pending(self, login_id: str) -> dict[str, Any]:
         with self._lock:
-            pending = self._pending.get(state)
+            pending = self._pending.get(login_id)
         if not pending or pending["expires_at"] < time.time():
             raise HTTPException(400, "Invalid or expired login state. Start the connection again.")
         return pending
 
-    async def login_page(self, state: str) -> HTMLResponse:
-        pending = self._get_pending(state)
+    async def login_page(self, login_id: str) -> HTMLResponse:
+        pending = self._get_pending(login_id)
         redirect_uri = pending["redirect_uri"]
         redirect_host = urlparse(redirect_uri).hostname or redirect_uri
         client_label = pending.get("client_name") or pending["client_id"]
@@ -350,7 +396,7 @@ class SgxOAuthProvider(
   <code>{html.escape(redirect_host)}</code>.</p>
   {loopback_warning}
   <form action="/login/callback" method="post">
-    <input type="hidden" name="state" value="{html.escape(state)}">
+    <input type="hidden" name="login" value="{html.escape(login_id)}">
     <label for="password">sgx MCP password</label>
     <input type="password" id="password" name="password" required autofocus
            autocomplete="current-password">
@@ -364,13 +410,21 @@ class SgxOAuthProvider(
     async def login_callback(self, request: Request) -> Response:
         form = await request.form()
         password = form.get("password")
-        state = form.get("state")
-        if not isinstance(password, str) or not isinstance(state, str) or not password or not state:
-            raise HTTPException(400, "Missing password or state")
+        # "login" is the server-issued id; "state" is accepted only so a page
+        # served by an older build still completes.
+        login_id = form.get("login") or form.get("state")
+        if (
+            not isinstance(password, str)
+            or not isinstance(login_id, str)
+            or not password
+            or not login_id
+        ):
+            raise HTTPException(400, "Missing password or login id")
 
-        source = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
-            request.client.host if request.client else "unknown"
-        )
+        # Key on the socket peer, never X-Forwarded-For: the leftmost entry is
+        # client-supplied, so a spoofing attacker would get a fresh bucket per
+        # request and unlimited guesses. A global counter backs it up.
+        source = request.client.host if request.client else "unknown"
         now = time.time()
         with self._lock:
             attempts = [
@@ -379,18 +433,32 @@ class SgxOAuthProvider(
                 if now - t < _FAILED_LOGIN_WINDOW_SECONDS
             ]
             self._failed_logins[source] = attempts
-        if len(attempts) >= _MAX_FAILED_LOGINS:
-            raise HTTPException(429, "Too many failed attempts. Try again later.")
+            self._global_failures = [
+                t for t in self._global_failures if now - t < _FAILED_LOGIN_WINDOW_SECONDS
+            ]
+            if (
+                len(attempts) >= _MAX_FAILED_LOGINS
+                or len(self._global_failures) >= _MAX_GLOBAL_FAILED_LOGINS
+            ):
+                raise HTTPException(429, "Too many failed attempts. Try again later.")
 
-        if not secrets.compare_digest(password, self._password):
-            with self._lock:
-                self._failed_logins[source].append(now)
-            raise HTTPException(401, "Invalid password")
+            if not secrets.compare_digest(password, self._password):
+                self._failed_logins.setdefault(source, []).append(now)
+                self._global_failures.append(now)
+                raise HTTPException(401, "Invalid password")
 
-        pending = self._get_pending(state)
-        code = f"sgx_code_{secrets.token_urlsafe(24)}"
-        granted = [s for s in pending["scopes"] if s == SCOPE] or [SCOPE]
-        with self._lock:
+            # Checked and consumed under one lock: a double-submit cannot mint
+            # two codes, and a valid login cannot race a failed-attempt eviction.
+            pending = self._pending.get(login_id)
+            if not pending or pending["expires_at"] < now:
+                raise HTTPException(
+                    400, "Invalid or expired login state. Start the connection again."
+                )
+            self._pending.pop(login_id, None)
+            self._failed_logins.pop(source, None)
+
+            code = f"sgx_code_{secrets.token_urlsafe(24)}"
+            granted = [scope for scope in pending["scopes"] if scope == SCOPE] or [SCOPE]
             self._codes[code] = AuthorizationCode(
                 code=code,
                 client_id=pending["client_id"],
@@ -402,7 +470,7 @@ class SgxOAuthProvider(
                 resource=pending.get("resource"),
                 subject="operator",
             )
-            del self._pending[state]
-            self._failed_logins.pop(source, None)
-        redirect = construct_redirect_uri(pending["redirect_uri"], code=code, state=state)
+        redirect = construct_redirect_uri(
+            pending["redirect_uri"], code=code, state=pending.get("client_state") or ""
+        )
         return RedirectResponse(url=redirect, status_code=302)

@@ -45,12 +45,30 @@ jobs:
         id: ver
         run: |
           set -euo pipefail
-          version="$(uv run python -c "import tomllib,pathlib;print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match pyproject version ${version} (expected v${version})"
-            exit 1
-          fi
+          uv run python - <<'PY'
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
+          init_text = pathlib.Path("src/sgx/__init__.py").read_text()
+          match = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+          pkg_version = match.group(1) if match else ""
+          ref = os.environ.get("GITHUB_REF_NAME", "")
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          print(f"pyproject={pyproject} __init__={pkg_version} ref={ref!r} ({ref_type})")
+
+          if pyproject != pkg_version:
+              raise SystemExit(
+                  f"::error::pyproject version {pyproject} != src/sgx/__init__.py {pkg_version}"
+              )
+          if ref_type == "tag" and ref != f"v{pyproject}":
+              raise SystemExit(f"::error::tag {ref} does not match pyproject v{pyproject}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"version={pyproject}\n")
+          PY
 
       - name: Build sdist and wheel
         run: uv build

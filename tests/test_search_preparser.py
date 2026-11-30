@@ -51,3 +51,40 @@ def test_parse_search_intent_includes_todays_date(monkeypatch):
     parse_search_intent("posts from last week about grok")
     system = captured["input"][0]["content"]
     assert date.today().isoformat() in system
+
+
+def test_schema_drops_fields_the_cli_ignores():
+    from sgx.search_preparser import SEARCH_PARAMETERS_SCHEMA
+
+    props = SEARCH_PARAMETERS_SCHEMA["properties"]
+    assert "allowed_x_handles" not in props
+    assert "excluded_x_handles" not in props
+    assert "enable_image_understanding" not in props
+    assert "enable_video_understanding" not in props
+
+
+def test_hallucinated_dates_are_dropped(monkeypatch):
+    import sgx.client as client_mod
+
+    monkeypatch.setattr(
+        client_mod,
+        "create_response",
+        lambda **kw: {
+            "output_text": '{"query": "q", "after": "last week", "before": "2026-11-30"}'
+        },
+    )
+
+    params = parse_search_intent("anything")
+
+    assert params.after is None  # invalid date discarded, not passed through
+    assert params.before == "2026-11-30"
+
+
+def test_out_of_range_count_is_clamped(monkeypatch):
+    import sgx.client as client_mod
+
+    monkeypatch.setattr(
+        client_mod, "create_response", lambda **kw: {"output_text": '{"query": "q", "count": 99}'}
+    )
+
+    assert parse_search_intent("anything").count == 20

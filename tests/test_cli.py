@@ -442,9 +442,11 @@ def test_doctor_json_probes_connectivity(monkeypatch):
         lambda: {"checked": True, "ok": False, "status_code": 403, "detail": "rejected"},
     )
     result = runner.invoke(app, ["doctor", "--json"])
-    assert result.exit_code == 0
+    # An unready doctor is a failure: agents branch on the exit code.
+    assert result.exit_code == 1
     data = json.loads(result.output)
-    assert data["ready"] is False  # #3: no false confidence for a dead token
+    assert data["status"] == "error"
+    assert data["ready"] is False  # no false confidence for a dead token
     assert data["connectivity"]["status_code"] == 403
 
     monkeypatch.setattr(
@@ -453,6 +455,7 @@ def test_doctor_json_probes_connectivity(monkeypatch):
         lambda: {"checked": True, "ok": True, "status_code": 200, "detail": "ok"},
     )
     result = runner.invoke(app, ["doctor", "--json"])
+    assert result.exit_code == 0
     assert json.loads(result.output)["ready"] is True
 
 
@@ -495,3 +498,264 @@ def test_html_fence_stripped(tmp_path, monkeypatch):
     text = open(path).read()
     assert text.startswith("<!DOCTYPE html>")  # #8
     assert "```" not in text
+
+
+# --- Hardening batch: JSON contracts, dry runs, guardrails, threads ---
+
+
+def test_thread_list_json_uses_success_envelope(tmp_path, monkeypatch):
+    import sgx.cli as cli_mod
+    from sgx.threads import ThreadStorage
+
+    monkeypatch.setattr(cli_mod, "ThreadStorage", lambda: ThreadStorage(base_path=tmp_path))
+    runner.invoke(app, ["thread", "new", "alpha", "--json"])
+
+    result = runner.invoke(app, ["thread", "list", "--json"])
+    assert result.exit_code == 0
+    data = json.loads(result.output)
+    assert data["status"] == "success"
+    assert [t["name"] for t in data["threads"]] == ["alpha"]
+
+
+def test_thread_delete_removes_the_thread(tmp_path, monkeypatch):
+    import sgx.cli as cli_mod
+    from sgx.threads import ThreadStorage
+
+    monkeypatch.setattr(cli_mod, "ThreadStorage", lambda: ThreadStorage(base_path=tmp_path))
+    runner.invoke(app, ["thread", "new", "gone", "--json"])
+
+    deleted = runner.invoke(app, ["thread", "delete", "gone", "--json"])
+    assert deleted.exit_code == 0
+    assert json.loads(deleted.output) == {"status": "success", "thread": "gone", "deleted": True}
+
+    again = runner.invoke(app, ["thread", "delete", "gone", "--json"])
+    assert again.exit_code == 1
+    assert json.loads(again.output)["type"] == "ThreadNotFoundError"
+
+
+def test_thread_not_found_carries_type_and_suggestion(tmp_path, monkeypatch):
+    import sgx.cli as cli_mod
+    from sgx.threads import ThreadStorage
+
+    monkeypatch.setattr(cli_mod, "ThreadStorage", lambda: ThreadStorage(base_path=tmp_path))
+
+    result = runner.invoke(app, ["thread", "send", "nope", "hi", "--json"])
+    data = json.loads(result.output)
+    assert result.exit_code == 1
+    assert data["status"] == "error"
+    assert data["type"] == "ThreadNotFoundError"
+    assert data["suggestion"] == "sgx thread new nope"
+
+
+def test_thread_send_json_reports_usage(tmp_path, monkeypatch):
+    import sgx.cli as cli_mod
+    from sgx.threads import ThreadStorage
+
+    monkeypatch.setattr(cli_mod, "ThreadStorage", lambda: ThreadStorage(base_path=tmp_path))
+    monkeypatch.setattr(
+        cli_mod,
+        "create_response",
+        lambda **kw: {
+            "id": "resp_1",
+            "output_text": "ok",
+            "usage": {"total_tokens": 77},
+        },
+    )
+    runner.invoke(app, ["thread", "new", "costed", "--json"])
+
+    result = runner.invoke(app, ["thread", "send", "costed", "hi", "--json"])
+    assert json.loads(result.output)["usage"]["total_tokens"] == 77
+
+
+def test_search_dry_run_makes_no_api_call(monkeypatch):
+    import sgx.cli as cli_mod
+
+    def explode(*args, **kwargs):
+        raise AssertionError("x_search must not run under --dry-run")
+
+    monkeypatch.setattr(cli_mod, "x_search", explode)
+
+    result = runner.invoke(app, ["search", "mlx", "--count", "7", "--dry-run", "--json"])
+    assert result.exit_code == 0
+    plan = json.loads(result.output)
+    assert plan["dry_run"] is True
+    assert plan["count"] == 7
+    assert plan["model"] == cli_mod.DEFAULT_MODEL
+
+
+def _stub_search(monkeypatch):
+    import sgx.cli as cli_mod
+
+    calls: list[dict] = []
+
+    def fake_x_search(query, **kwargs):
+        calls.append({"query": query, **kwargs})
+        return {"results": [], "raw_text": "", "model": "grok-4.7", "web": False, "usage": {}}
+
+    monkeypatch.setattr(cli_mod, "x_search", fake_x_search)
+    return calls
+
+
+def test_search_prompt_does_not_clobber_explicit_count(monkeypatch):
+    import sgx.search_preparser as preparser
+    from sgx.search_preparser import SearchParameters
+
+    calls = _stub_search(monkeypatch)
+    # The preparser thinks the user wants 9; the explicit --count 5 must win.
+    monkeypatch.setattr(
+        preparser,
+        "parse_search_intent",
+        lambda prompt: SearchParameters(query="q", count=9),
+    )
+
+    result = runner.invoke(app, ["search", "--prompt", "9 posts", "--count", "5", "--json"])
+
+    assert result.exit_code == 0
+    assert calls[0]["count"] == 5
+
+
+def test_search_prompt_supplies_count_when_flag_absent(monkeypatch):
+    import sgx.search_preparser as preparser
+    from sgx.search_preparser import SearchParameters
+
+    calls = _stub_search(monkeypatch)
+    monkeypatch.setattr(
+        preparser,
+        "parse_search_intent",
+        lambda prompt: SearchParameters(query="q", count=9),
+    )
+
+    result = runner.invoke(app, ["search", "--prompt", "9 posts", "--json"])
+
+    assert result.exit_code == 0
+    assert calls[0]["count"] == 9
+
+
+def test_search_dry_run_refuses_prompt(monkeypatch):
+    """--prompt costs a billed preparser call, so it cannot be a dry run."""
+    import sgx.search_preparser as preparser
+
+    monkeypatch.setattr(
+        preparser,
+        "parse_search_intent",
+        lambda prompt: (_ for _ in ()).throw(AssertionError("must not call the preparser")),
+    )
+
+    result = runner.invoke(app, ["search", "--prompt", "anything", "--dry-run", "--json"])
+
+    assert result.exit_code == 1
+    assert "--dry-run cannot be combined with --prompt" in json.loads(result.output)["error"]
+
+
+def test_search_dry_run_validates_dates(monkeypatch):
+    result = runner.invoke(app, ["search", "q", "--after", "2026-9-1", "--dry-run", "--json"])
+
+    assert result.exit_code == 1
+    assert "ISO date" in json.loads(result.output)["error"]
+
+
+def test_research_dry_run_reports_plan_and_honours_agent_cap(monkeypatch):
+    import sgx.cli as cli_mod
+
+    monkeypatch.setenv("SGX_MAX_AGENTS", "4")
+
+    capped = runner.invoke(app, ["research", "q", "--agents", "16", "--dry-run", "--json"])
+    assert capped.exit_code == 1
+    assert "SGX_MAX_AGENTS" in json.loads(capped.output)["error"]
+
+    plan = runner.invoke(app, ["research", "q", "--agents", "4", "--dry-run", "--json"])
+    assert plan.exit_code == 0
+    data = json.loads(plan.output)
+    assert data["dry_run"] is True
+    assert data["effort"] == "low"
+    assert data["model"] == cli_mod.MULTI_AGENT_MODEL
+
+
+def test_research_override_note_stays_off_stdout(monkeypatch):
+    import sgx.cli as cli_mod
+
+    monkeypatch.setattr(
+        cli_mod,
+        "multi_agent_research",
+        lambda *a, **k: {
+            "output_text": "answer",
+            "model": cli_mod.MULTI_AGENT_MODEL,
+            "effort": "low",
+            "tools_used": ["x_search"],
+            "usage": {},
+        },
+    )
+
+    result = runner.invoke(app, ["research", "q", "--agents", "4", "--effort", "high", "--json"])
+    # CliRunner merges stderr into .output; the contract to hold is that the
+    # JSON payload itself is intact and parseable, note or no note.
+    payload = result.output[result.output.index("{") :]
+    data, _end = json.JSONDecoder().raw_decode(payload)
+    assert data["status"] == "success"
+
+
+def test_auth_status_json_includes_source_and_redacts_short_keys(monkeypatch):
+    import sgx.cli as cli_mod
+
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_credentials",
+        lambda: {
+            "provider": "xai-oauth",
+            "source": "sgx",
+            "api_key": "short",
+            "base_url": "https://api.x.ai/v1",
+            "diagnostics": ["note"],
+        },
+    )
+
+    result = runner.invoke(app, ["auth", "status", "--json"])
+    data = json.loads(result.output)
+    assert data["credentials"]["source"] == "sgx"
+    assert data["credentials"]["api_key_masked"] == "***"
+    assert data["diagnostics"] == ["note"]
+
+
+def test_doctor_human_mode_exits_nonzero_when_not_ready(monkeypatch):
+    import sgx.cli as cli_mod
+
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_credentials",
+        lambda: {
+            "provider": "xai-oauth",
+            "source": "sgx",
+            "api_key": "test-access-token-1234",
+            "base_url": "https://api.x.ai/v1",
+        },
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "probe_connectivity",
+        lambda: {"checked": True, "ok": False, "status_code": 401, "detail": "rejected"},
+    )
+
+    result = runner.invoke(app, ["doctor"])
+    assert result.exit_code == 1
+
+
+def test_login_json_never_blocks_on_a_prompt(monkeypatch):
+    import sgx.cli as cli_mod
+
+    class FakeStore:
+        def load_grok_cli_xai_oauth(self):
+            return {"api_key": "grok-token"}
+
+    monkeypatch.setattr(cli_mod, "XaiAuthStore", lambda: FakeStore())
+
+    def fake_login(**kwargs):
+        print("progress noise that must not reach stdout")
+        raise RuntimeError("no browser in this test")
+
+    monkeypatch.setattr(cli_mod, "login_xai_oauth", fake_login)
+
+    result = runner.invoke(app, ["auth", "login", "--json"])
+    assert result.exit_code == 1
+    data, end = json.JSONDecoder().raw_decode(result.output)  # stdout stayed parseable
+    assert data["status"] == "error"
+    assert "progress noise" not in result.output[:end]

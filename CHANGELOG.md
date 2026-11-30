@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `--dry-run` on `sgx search` and `sgx research`: prints the resolved query, model, effort/tools and filters without calling xAI.
+- `sgx thread delete <name>` and the MCP `thread_delete` tool.
+- `sgx auth login --import-grok-cli` for non-interactive import of `~/.grok/auth.json` credentials.
+- `usage` is now returned by `x_search` and `sgx thread send`, so billed tokens are visible to agents.
+- Typed `XaiApiError` (subclass of `RuntimeError`) carrying `status_code` and `retryable`.
+- Bounded retry with exponential backoff for `429`/`502`/`503`/`504`, honouring `Retry-After`; POSTs retry only `429` because a 5xx may already have been billed.
+- `SGX_MAX_AGENTS` (default 16), `SGX_MCP_MAX_CONCURRENT_RESEARCH` (default 1) and `SGX_MCP_RESEARCH_TIMEOUT` (default 240s) guardrails.
+- CI job that installs runtime deps only, proving the base CLI works without the `mcp` extra and that `sgx mcp` fails with a clear hint.
+
+### Changed
+- **Breaking:** `sgx thread list --json` returns `{"status": "success", "threads": [...]}` instead of a bare array.
+- **Breaking:** `--after`/`--before` must be strict `YYYY-MM-DD` (previously anything that string-sorted was accepted, including `2026-9-1`).
+- **Breaking:** the `--prompt` preparser no longer emits `allowed_x_handles`, `excluded_x_handles`, `enable_image_understanding` or `enable_video_understanding` — the CLI silently discarded them.
+- `--count` is `Optional`: an explicit `--count 5` is no longer overwritten by `--prompt`.
+- `sgx doctor` exits `1` when `ready` is false (same JSON body, `status: "error"`), so preflight can gate on the exit code.
+- `thread send`/`thread show` route "thread not found" through the standard error envelope (it now carries `type`), and `--json` never prompts: `auth login` skips the Grok-CLI confirm and sends login progress to stderr.
+- Token masking goes through one helper everywhere (short keys are fully redacted).
+- `check_untyped_defs` is enabled; the deprecated `asyncio.get_event_loop_policy()` test helpers are gone.
+
+### Fixed
+- `~/.sgx/auth.json` and the MCP OAuth store are written atomically with `0600`, under a lock, so concurrent CLI/MCP processes cannot corrupt them or double-spend a rotating refresh token.
+- The 401 refresh-and-retry only runs when the active credential source is the native sgx store, and only for credential-shaped 403s — an `XAI_API_KEY`/Hermes call is no longer swapped onto a rotated sgx token, and plan/tier 403s are not retried.
+- MCP login throttling keys on the socket peer instead of the spoofable `X-Forwarded-For`, with a global backstop; the consent flow uses a server-generated login id so a client-supplied `state` can no longer fixate an in-flight login.
+- Dynamic client registration is capped (oldest registration evicted) so it cannot grow the store without bound.
+- Thread names that sanitize to the same filename get a hash suffix instead of silently sharing a file, and a name/file mismatch now raises instead of returning the wrong thread.
+- Thread files are written atomically, per-thread locks replace the single global MCP lock (a slow send no longer stalls every other thread), and concurrent CLI sends no longer race on `previous_response_id`.
+- Transport failures surface as `XaiApiError` with exit code 1 instead of leaking `httpx` exceptions into the "Unexpected error" path.
+
+### Removed
+- The unused `python-dotenv` runtime dependency and `respx` dev dependency.
+
 ## [0.3.1] - 2026-11-30
 
 ### Changed
