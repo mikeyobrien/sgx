@@ -263,3 +263,49 @@ def test_locked_block_supports_multi_step_updates(tmp_path):
 
     thread = storage.load("multi")
     assert thread.response_ids == ["resp_a", "resp_b"]
+
+
+def test_legacy_file_is_retired_after_migration(tmp_path):
+    """Writing a pre-hash thread must not leave a duplicate copy behind."""
+    import json
+
+    threads_dir = tmp_path / "threads"
+    threads_dir.mkdir(parents=True)
+    legacy = threads_dir / "my_research_agent.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "name": "My Research Agent!",
+                "model": "grok-4.3",
+                "response_ids": ["resp_old"],
+                "created_at": "",
+                "last_used": "",
+                "turns": [],
+            }
+        )
+    )
+    storage = ThreadStorage(base_path=tmp_path)
+
+    storage.append_response("My Research Agent!", "resp_new", user="u", grok="g")
+
+    assert not legacy.exists()  # old file retired
+    assert [t.name for t in storage.list()] == ["My Research Agent!"]
+    assert storage.load("My Research Agent!").response_ids == ["resp_old", "resp_new"]
+
+
+def test_legacy_file_holding_another_name_is_not_resolved(tmp_path):
+    """A shared pre-hash filename must not make an unrelated name look present."""
+    import json
+
+    threads_dir = tmp_path / "threads"
+    threads_dir.mkdir(parents=True)
+    (threads_dir / "a_b.json").write_text(
+        json.dumps({"name": "a/b", "model": "grok-4.3", "response_ids": []})
+    )
+    storage = ThreadStorage(base_path=tmp_path)
+
+    assert storage.exists("a b") is False
+    storage.create(name="a b", model="grok-4.7")  # must not collide
+
+    assert storage.load("a b").name == "a b"
+    assert storage.load("a/b").name == "a/b"

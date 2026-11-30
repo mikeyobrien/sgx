@@ -166,6 +166,8 @@ class SgxOAuthProvider(
                 # tokens would let anyone log the operator out by spraying
                 # /register. Only idle registrations (no live tokens) are
                 # evictable; if there are none, refuse the registration.
+                # Expired tokens must not make a client look active forever.
+                self._prune_expired()
                 active = {v.get("client_id") for v in self._data["access_tokens"].values()} | {
                     v.get("client_id") for v in self._data["refresh_tokens"].values()
                 }

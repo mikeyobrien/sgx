@@ -381,8 +381,10 @@ def _register_tools(server: FastMCP) -> None:
         clean_name = name.strip()
 
         def send() -> dict[str, Any]:
-            with _thread_lock(clean_name):
-                storage = ThreadStorage()
+            storage = ThreadStorage()
+            # Both locks: threading for this process, flock for a concurrent CLI
+            # (or a second MCP host) touching the same thread file.
+            with _thread_lock(clean_name), storage.locked(clean_name):
                 thread = storage.load(clean_name)  # raises ThreadNotFoundError
                 previous_id = thread.response_ids[-1] if thread.response_ids else None
                 tools = ["web_search", "x_search"] if web else None
@@ -393,7 +395,7 @@ def _register_tools(server: FastMCP) -> None:
                     tools=tools,
                 )
                 if result.get("id"):
-                    storage.append_response(
+                    storage.append_response_unlocked(
                         clean_name,
                         result["id"],
                         user=message,
@@ -456,9 +458,11 @@ def _register_tools(server: FastMCP) -> None:
         """
         limit = max(1, min(limit, 20))
 
+        clean_name = name.strip()
+
         def show() -> dict[str, Any]:
             storage = ThreadStorage()
-            thread = storage.load(name)  # raises ThreadNotFoundError
+            thread = storage.load(clean_name)  # raises ThreadNotFoundError
             turns = [
                 {
                     "response_id": t["response_id"],

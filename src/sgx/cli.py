@@ -711,6 +711,8 @@ def thread_new(
 
         rprint(f"[green]Created thread[/green] '{name}' (model: {model})")
         rprint("Use: sgx thread send " + name + ' "your first message"')
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
     except Exception as e:
         _handle_cli_error(e, "Error creating thread", json_output=json_output)
 
@@ -839,6 +841,8 @@ def thread_show(
         thread = storage.load(name)
     except ThreadNotFoundError as e:
         _handle_cli_error(e, "Thread not found", json_output=json_output)
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
 
     if json_output:
         turns = thread_turns(thread, limit)
@@ -894,6 +898,8 @@ def thread_delete(
         rprint(f"[green]Deleted thread[/green] '{name}'")
     except ThreadNotFoundError as e:
         _handle_cli_error(e, "Thread not found", json_output=json_output)
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
     except Exception as e:
         _handle_cli_error(e, "Error deleting thread", json_output=json_output)
 

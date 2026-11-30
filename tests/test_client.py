@@ -394,3 +394,42 @@ def test_retry_after_zero_does_not_fall_back_to_backoff(httpx_mock, monkeypatch)
     x_search("q")
 
     assert slept == [0.0]
+
+
+def test_refresh_does_not_consume_the_retry_budget(httpx_mock, monkeypatch):
+    """401 -> 429 -> 429 with max_retries=2 must still use both retries."""
+    _patch_auth_source(monkeypatch, "sgx")
+    monkeypatch.setattr(client_mod, "_refresh_sgx_token_now", lambda _stale=None: True)
+    httpx_mock.add_response(
+        url="https://api.x.ai/v1/responses", status_code=401, json={"error": "expired token"}
+    )
+    for _ in range(3):  # two retryable 429s plus the final one that gives up
+        httpx_mock.add_response(
+            url="https://api.x.ai/v1/responses",
+            status_code=429,
+            headers={"retry-after": "0"},
+            json={"error": "slow down"},
+        )
+
+    resp = client_mod._api_request("POST", "/responses", json_body={}, max_retries=2)
+
+    assert resp.status_code == 429
+    # 401 pass is free, then two retries, then the final attempt: 4 requests.
+    assert len(httpx_mock.get_requests()) == 4
+
+
+def test_retry_after_nan_falls_back_to_backoff(httpx_mock, monkeypatch):
+    _patch_auth_source(monkeypatch, "sgx")
+    slept: list[float] = []
+    monkeypatch.setattr(client_mod.time, "sleep", lambda seconds: slept.append(seconds))
+    httpx_mock.add_response(
+        url="https://api.x.ai/v1/responses",
+        status_code=429,
+        headers={"retry-after": "nan"},
+        json={"error": "slow down"},
+    )
+    httpx_mock.add_response(url="https://api.x.ai/v1/responses", json=PURE_X_PAYLOAD)
+
+    x_search("q")
+
+    assert slept and slept[0] > 0  # backoff used, not a NaN sleep

@@ -182,7 +182,7 @@ class XaiAuthStore:
             return None
         if _sgx_access_token_expired(entry):
             self.diagnostics.append("sgx xAI OAuth access token expired — refreshing")
-            if not self.refresh_sgx_access_token():
+            if not self.refresh_sgx_access_token(stale_access_token=token):
                 return None
             # Re-read the freshly saved entry
             data = _load_json(self.sgx_auth_path)

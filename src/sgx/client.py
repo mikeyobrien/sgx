@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from datetime import date
@@ -81,9 +82,12 @@ def _retry_after_seconds(resp: httpx.Response) -> Optional[float]:
     if not raw:
         return None
     try:
-        return max(0.0, float(raw))
+        value = float(raw)
     except ValueError:
         return None
+    if not math.isfinite(value):
+        return None
+    return max(0.0, value)
 
 
 def _backoff_seconds(attempt: int) -> float:
@@ -207,9 +211,11 @@ def _api_request(
             ):
                 refreshed = True
                 if _refresh_sgx_token_now(auth[0]):
-                    # Re-resolve the rotated token; this pass does not consume
-                    # the retry budget, so a final-attempt 401 still recovers.
+                    # Re-resolve the rotated token. Rolling the attempt counter
+                    # back means a refresh never eats a retry, so a final-attempt
+                    # 401 still recovers and the backoff tiers stay intact.
                     auth = _resolve_auth(None)
+                    attempt -= 1
                     continue
             return resp
 

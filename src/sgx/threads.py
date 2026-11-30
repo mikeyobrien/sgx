@@ -126,17 +126,26 @@ class ThreadStorage:
             yield
 
     def exists(self, name: str) -> bool:
-        return self._get_thread_path(name).exists() or self._legacy_thread_path(name).exists()
+        return self._resolve_existing_path(name) is not None
 
     def _resolve_existing_path(self, name: str) -> Optional[Path]:
-        """Return the file holding this exact thread, tolerating legacy names."""
+        """Return the file holding this exact thread, tolerating legacy names.
+
+        A legacy filename is only accepted when the file's stored name matches
+        exactly: two names can share a pre-hash filename ("a b" and "a/b"), and
+        resolving by filename alone would hand back the wrong thread.
+        """
         primary = self._get_thread_path(name)
         if primary.exists():
             return primary
         legacy = self._legacy_thread_path(name)
-        if legacy.exists() and legacy != primary:
-            return legacy
-        return None
+        if legacy == primary or not legacy.exists():
+            return None
+        try:
+            stored = json.loads(legacy.read_text()).get("name")
+        except Exception:
+            return None
+        return legacy if stored == name else None
 
     def create(
         self,
@@ -168,8 +177,6 @@ class ThreadStorage:
     ) -> Thread:
         """Body of create(); caller already holds `locked(name)`."""
         existing_path = self._resolve_existing_path(name)
-        if existing_path is not None and not exist_ok:
-            raise ThreadExistsError(f"Thread '{name}' already exists")
         if existing_path is not None:
             stored = json.loads(existing_path.read_text()).get("name")
             if stored is not None and stored != name:
@@ -177,6 +184,8 @@ class ThreadStorage:
                     f"Thread name '{name}' is already used by '{stored}'. "
                     "Pick a different name or delete the other thread first."
                 )
+            if not exist_ok:
+                raise ThreadExistsError(f"Thread '{name}' already exists")
         now = datetime.now(timezone.utc).isoformat()
         response_ids = [initial_response_id] if initial_response_id else []
 
@@ -282,6 +291,15 @@ class ThreadStorage:
                 json.dump(thread.to_dict(), handle, indent=2)
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, path)
+            # Migrating a pre-hash thread: drop the old file, or list() shows
+            # the same thread twice and delete() gets resurrected on next load.
+            legacy = self._legacy_thread_path(thread.name)
+            if legacy != path and legacy.exists():
+                try:
+                    if json.loads(legacy.read_text()).get("name") == thread.name:
+                        legacy.unlink()
+                except Exception:
+                    pass
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
