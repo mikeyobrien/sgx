@@ -34,7 +34,7 @@ def make_client():
 
 
 def run(coro):
-    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def test_password_required(tmp_path):
@@ -65,7 +65,10 @@ def _full_flow(provider):
         resource="https://example.ts.net/mcp",
     )
     login_url = run(provider.authorize(client, params))
-    assert login_url == "https://example.ts.net/login?state=state-123"
+    # The login id is server-generated; the client's own state is only echoed
+    # back on the final redirect.
+    assert login_url.startswith("https://example.ts.net/login?login=")
+    login_id = login_url.split("login=")[1]
 
     # Simulate the consent form POST.
     class FakeRequest:
@@ -73,12 +76,13 @@ def _full_flow(provider):
         client = None
 
         async def form(self):
-            return {"password": "hunter2", "state": "state-123"}
+            return {"password": "hunter2", "login": login_id}
 
     response = run(provider.login_callback(FakeRequest()))  # type: ignore[arg-type]
     assert response.status_code == 302
     location = response.headers["location"]
     assert "code=sgx_code_" in location
+    assert "state=state-123" in location
     code = location.split("code=")[1].split("&")[0]
 
     auth_code = run(provider.load_authorization_code(client, code))
@@ -152,11 +156,12 @@ def test_wrong_password_rejected_and_throttled(tmp_path):
     }
 
     class BadRequest:
+        # A spoofed X-Forwarded-For must not open a fresh attempt bucket.
         headers = {"x-forwarded-for": "1.2.3.4"}
         client = None
 
         async def form(self):
-            return {"password": "wrong", "state": "s"}
+            return {"password": "wrong", "login": "s"}
 
     for _ in range(10):
         with pytest.raises(HTTPException) as exc:
@@ -185,7 +190,46 @@ def test_login_page_shows_redirect_host(tmp_path):
         redirect_uri=AnyHttpUrl("https://claude.ai/api/mcp/auth_callback"),
         redirect_uri_provided_explicitly=True,
     )
-    run(provider.authorize(client, params))
-    page = run(provider.login_page("st"))
+    login_url = run(provider.authorize(client, params))
+    page = run(provider.login_page(login_url.split("login=")[1]))
     assert b"claude.ai" in page.body
     assert b"password" in page.body
+
+
+def test_login_id_is_server_generated_so_state_cannot_be_fixated(tmp_path):
+    provider = make_provider(tmp_path)
+    client = make_client()
+    run(provider.register_client(client))
+    params = AuthorizationParams(
+        state="attacker-chosen-state",
+        scopes=["sgx"],
+        code_challenge="c",
+        redirect_uri=AnyHttpUrl("https://claude.ai/api/mcp/auth_callback"),
+        redirect_uri_provided_explicitly=True,
+    )
+    url_one = run(provider.authorize(client, params))
+    url_two = run(provider.authorize(client, params))
+    assert url_one != url_two  # distinct server-issued ids
+    assert len(provider._pending) == 2  # neither overwrote the other
+
+
+def test_register_client_caps_and_evicts_oldest(tmp_path):
+    from sgx.mcp_auth import _MAX_CLIENTS
+
+    provider = make_provider(tmp_path)
+    for i in range(_MAX_CLIENTS + 5):
+        client = OAuthClientInformationFull(
+            client_id=f"c{i}",
+            redirect_uris=[AnyHttpUrl("https://claude.ai/api/mcp/auth_callback")],
+        )
+        run(provider.register_client(client))
+
+    assert len(provider._data["clients"]) == _MAX_CLIENTS
+    assert "c0" not in provider._data["clients"]  # oldest registration evicted
+    assert f"c{_MAX_CLIENTS + 4}" in provider._data["clients"]
+
+
+def test_oauth_store_is_created_private(tmp_path):
+    provider = make_provider(tmp_path)
+    run(provider.register_client(make_client()))
+    assert (tmp_path / "oauth.json").stat().st_mode & 0o777 == 0o600

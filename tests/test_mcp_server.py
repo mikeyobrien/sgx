@@ -13,7 +13,7 @@ from sgx.mcp_server import McpConfig, build_server
 
 
 def run(coro):
-    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def test_http_requires_password():
@@ -51,6 +51,7 @@ def test_tool_registry(server):
         "thread_send",
         "thread_list",
         "thread_show",
+        "thread_delete",
     }
 
 

@@ -21,7 +21,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from .auth import resolve_credentials
-from .client import create_response, multi_agent_research, slim_search_result, x_search
+from .client import (
+    DEFAULT_MODEL,
+    create_response,
+    multi_agent_research,
+    slim_search_result,
+    x_search,
+)
 from .mcp_auth import SCOPE, SgxOAuthProvider
 from .threads import ThreadStorage, thread_turns
 
@@ -37,7 +43,37 @@ INSTRUCTIONS = (
 )
 
 _DEFAULT_PORT = 8321
-_thread_lock = threading.Lock()
+# One lock per thread name: a long send on thread A must not stall thread B.
+_thread_locks: dict[str, threading.Lock] = {}
+_thread_locks_guard = threading.Lock()
+
+
+def _thread_lock(name: str) -> threading.Lock:
+    with _thread_locks_guard:
+        lock = _thread_locks.get(name)
+        if lock is None:
+            lock = threading.Lock()
+            _thread_locks[name] = lock
+        return lock
+
+
+def _max_concurrent_research() -> int:
+    try:
+        return max(1, int(os.environ.get("SGX_MCP_MAX_CONCURRENT_RESEARCH", "1")))
+    except ValueError:
+        return 1
+
+
+def _research_timeout_seconds() -> float:
+    """Stay under the MCP client's tool-call cutoff (240s on claude.ai)."""
+    try:
+        return float(os.environ.get("SGX_MCP_RESEARCH_TIMEOUT", "240"))
+    except ValueError:
+        return 240.0
+
+
+# Bounds concurrent research runs: each one can spend 100k+ input tokens.
+_research_semaphore = asyncio.Semaphore(_max_concurrent_research())
 
 
 @dataclass
@@ -149,8 +185,8 @@ def build_server(config: McpConfig) -> FastMCP:
 
         @server.custom_route("/login", methods=["GET"])
         async def login_page(request: Request) -> Response:
-            state = request.query_params.get("state", "")
-            return await provider.login_page(state)
+            login_id = request.query_params.get("login") or request.query_params.get("state", "")
+            return await provider.login_page(login_id)
 
         @server.custom_route("/login/callback", methods=["POST"])
         async def login_callback(request: Request) -> Response:
@@ -278,18 +314,22 @@ def _register_tools(server: FastMCP) -> None:
             tools.append("web_search")
         if x:
             tools.append("x_search")
-        result = await asyncio.to_thread(
-            multi_agent_research,
-            question.strip(),
-            effort="low" if agents == 4 else "high",
-            tools=tools,
-        )
+        async with _research_semaphore:
+            result = await asyncio.to_thread(
+                multi_agent_research,
+                question.strip(),
+                effort="low" if agents == 4 else "high",
+                tools=tools,
+                timeout=_research_timeout_seconds(),
+            )
         # raw_response can be huge and duplicates output_text; drop it.
         result.pop("raw_response", None)
         return result
 
     @server.tool(annotations=_WRITE)
-    async def thread_new(name: str, model: str = "grok-4.7", force: bool = False) -> dict[str, Any]:
+    async def thread_new(
+        name: str, model: str = DEFAULT_MODEL, force: bool = False
+    ) -> dict[str, Any]:
         """Create a persistent research thread stored on the server.
 
         Threads chain xAI responses (previous_response_id) so a conversation
@@ -301,8 +341,9 @@ def _register_tools(server: FastMCP) -> None:
             raise ValueError("name must not be empty")
 
         def create() -> dict[str, Any]:
-            with _thread_lock:
-                thread = ThreadStorage().create(name=name.strip(), model=model, exist_ok=force)
+            clean_name = name.strip()
+            with _thread_lock(clean_name):
+                thread = ThreadStorage().create(name=clean_name, model=model, exist_ok=force)
             return {"name": thread.name, "model": thread.model, "message_count": 0}
 
         return await asyncio.to_thread(create)
@@ -319,7 +360,7 @@ def _register_tools(server: FastMCP) -> None:
             raise ValueError("message must not be empty")
 
         def send() -> dict[str, Any]:
-            with _thread_lock:
+            with _thread_lock(name):
                 storage = ThreadStorage()
                 thread = storage.load(name)  # raises ThreadNotFoundError
                 previous_id = thread.response_ids[-1] if thread.response_ids else None
@@ -346,6 +387,24 @@ def _register_tools(server: FastMCP) -> None:
                 }
 
         return await asyncio.to_thread(send)
+
+    @server.tool(annotations=_WRITE)
+    async def thread_delete(name: str) -> dict[str, Any]:
+        """Delete a persistent thread and its stored history.
+
+        This is irreversible: the thread's response chain and local transcript
+        are removed. Create a fresh thread with thread_new afterwards if needed.
+        """
+        clean = name.strip()
+        if not clean:
+            raise ValueError("name must not be empty")
+
+        def delete() -> dict[str, Any]:
+            with _thread_lock(clean):
+                ThreadStorage().delete(clean)
+            return {"thread": clean, "deleted": True}
+
+        return await asyncio.to_thread(delete)
 
     @server.tool(annotations=_READ_ONLY)
     async def thread_list() -> dict[str, Any]:
