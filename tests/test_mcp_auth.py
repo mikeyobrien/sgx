@@ -233,3 +233,21 @@ def test_oauth_store_is_created_private(tmp_path):
     provider = make_provider(tmp_path)
     run(provider.register_client(make_client()))
     assert (tmp_path / "oauth.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_dcr_never_evicts_a_client_holding_live_tokens(tmp_path):
+    from sgx.mcp_auth import _MAX_CLIENTS
+
+    provider = make_provider(tmp_path)
+    _full_flow(provider)  # client-1 now holds access + refresh tokens
+
+    for i in range(_MAX_CLIENTS + 5):
+        idle = OAuthClientInformationFull(
+            client_id=f"idle-{i}",
+            redirect_uris=[AnyHttpUrl("https://claude.ai/api/mcp/auth_callback")],
+        )
+        run(provider.register_client(idle))
+
+    # Unauthenticated registrations must not be able to log the operator out.
+    assert "client-1" in provider._data["clients"]
+    assert len(provider._data["clients"]) <= _MAX_CLIENTS

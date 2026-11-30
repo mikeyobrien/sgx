@@ -583,10 +583,24 @@ def test_search_dry_run_makes_no_api_call(monkeypatch):
     assert plan["model"] == cli_mod.DEFAULT_MODEL
 
 
+def _stub_search(monkeypatch):
+    import sgx.cli as cli_mod
+
+    calls: list[dict] = []
+
+    def fake_x_search(query, **kwargs):
+        calls.append({"query": query, **kwargs})
+        return {"results": [], "raw_text": "", "model": "grok-4.7", "web": False, "usage": {}}
+
+    monkeypatch.setattr(cli_mod, "x_search", fake_x_search)
+    return calls
+
+
 def test_search_prompt_does_not_clobber_explicit_count(monkeypatch):
     import sgx.search_preparser as preparser
     from sgx.search_preparser import SearchParameters
 
+    calls = _stub_search(monkeypatch)
     # The preparser thinks the user wants 9; the explicit --count 5 must win.
     monkeypatch.setattr(
         preparser,
@@ -594,25 +608,50 @@ def test_search_prompt_does_not_clobber_explicit_count(monkeypatch):
         lambda prompt: SearchParameters(query="q", count=9),
     )
 
-    result = runner.invoke(
-        app, ["search", "--prompt", "9 posts", "--count", "5", "--dry-run", "--json"]
-    )
+    result = runner.invoke(app, ["search", "--prompt", "9 posts", "--count", "5", "--json"])
+
     assert result.exit_code == 0
-    assert json.loads(result.output)["count"] == 5
+    assert calls[0]["count"] == 5
 
 
 def test_search_prompt_supplies_count_when_flag_absent(monkeypatch):
     import sgx.search_preparser as preparser
     from sgx.search_preparser import SearchParameters
 
+    calls = _stub_search(monkeypatch)
     monkeypatch.setattr(
         preparser,
         "parse_search_intent",
         lambda prompt: SearchParameters(query="q", count=9),
     )
 
-    result = runner.invoke(app, ["search", "--prompt", "9 posts", "--dry-run", "--json"])
-    assert json.loads(result.output)["count"] == 9
+    result = runner.invoke(app, ["search", "--prompt", "9 posts", "--json"])
+
+    assert result.exit_code == 0
+    assert calls[0]["count"] == 9
+
+
+def test_search_dry_run_refuses_prompt(monkeypatch):
+    """--prompt costs a billed preparser call, so it cannot be a dry run."""
+    import sgx.search_preparser as preparser
+
+    monkeypatch.setattr(
+        preparser,
+        "parse_search_intent",
+        lambda prompt: (_ for _ in ()).throw(AssertionError("must not call the preparser")),
+    )
+
+    result = runner.invoke(app, ["search", "--prompt", "anything", "--dry-run", "--json"])
+
+    assert result.exit_code == 1
+    assert "--dry-run cannot be combined with --prompt" in json.loads(result.output)["error"]
+
+
+def test_search_dry_run_validates_dates(monkeypatch):
+    result = runner.invoke(app, ["search", "q", "--after", "2026-9-1", "--dry-run", "--json"])
+
+    assert result.exit_code == 1
+    assert "ISO date" in json.loads(result.output)["error"]
 
 
 def test_research_dry_run_reports_plan_and_honours_agent_cap(monkeypatch):

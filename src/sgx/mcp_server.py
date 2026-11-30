@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import threading
 from dataclasses import dataclass
@@ -67,13 +68,20 @@ def _max_concurrent_research() -> int:
 def _research_timeout_seconds() -> float:
     """Stay under the MCP client's tool-call cutoff (240s on claude.ai)."""
     try:
-        return float(os.environ.get("SGX_MCP_RESEARCH_TIMEOUT", "240"))
+        value = float(os.environ.get("SGX_MCP_RESEARCH_TIMEOUT", "240"))
     except ValueError:
         return 240.0
+    if not math.isfinite(value) or value <= 0:
+        return 240.0
+    return max(1.0, value)
 
 
-# Bounds concurrent research runs: each one can spend 100k+ input tokens.
-_research_semaphore = asyncio.Semaphore(_max_concurrent_research())
+def _max_agents_cap() -> int:
+    """Same ceiling as the CLI, so SGX_MAX_AGENTS also applies over MCP."""
+    try:
+        return max(1, int(os.environ.get("SGX_MAX_AGENTS", "16")))
+    except ValueError:
+        return 16
 
 
 @dataclass
@@ -213,9 +221,15 @@ def run(config: McpConfig) -> None:
 
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+# Deletion has no undo: clients use destructiveHint to decide whether to confirm.
+_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
 def _register_tools(server: FastMCP) -> None:
+    # Per-server instance and per-event-loop: a module-level Semaphore would be
+    # shared across build_server() calls and ignore later env changes.
+    research_semaphore = asyncio.Semaphore(_max_concurrent_research())
+
     @server.tool(annotations=_READ_ONLY)
     async def sgx_status() -> dict[str, Any]:
         """Check whether the sgx server can resolve xAI credentials.
@@ -309,12 +323,17 @@ def _register_tools(server: FastMCP) -> None:
             raise ValueError("question must not be empty")
         if agents not in (4, 16):
             raise ValueError("agents must be 4 or 16")
+        if agents > _max_agents_cap():
+            raise ValueError(
+                f"agents={agents} exceeds SGX_MAX_AGENTS={_max_agents_cap()}; "
+                "lower the request or raise the cap on the server host"
+            )
         tools: list[str] = []
         if web:
             tools.append("web_search")
         if x:
             tools.append("x_search")
-        async with _research_semaphore:
+        async with research_semaphore:
             result = await asyncio.to_thread(
                 multi_agent_research,
                 question.strip(),
@@ -359,10 +378,12 @@ def _register_tools(server: FastMCP) -> None:
         if not message.strip():
             raise ValueError("message must not be empty")
 
+        clean_name = name.strip()
+
         def send() -> dict[str, Any]:
-            with _thread_lock(name):
+            with _thread_lock(clean_name):
                 storage = ThreadStorage()
-                thread = storage.load(name)  # raises ThreadNotFoundError
+                thread = storage.load(clean_name)  # raises ThreadNotFoundError
                 previous_id = thread.response_ids[-1] if thread.response_ids else None
                 tools = ["web_search", "x_search"] if web else None
                 result = create_response(
@@ -373,13 +394,13 @@ def _register_tools(server: FastMCP) -> None:
                 )
                 if result.get("id"):
                     storage.append_response(
-                        name,
+                        clean_name,
                         result["id"],
                         user=message,
                         grok=result.get("output_text", ""),
                     )
                 return {
-                    "thread": name,
+                    "thread": clean_name,
                     "model": thread.model,
                     "response_id": result.get("id"),
                     "output_text": result.get("output_text", ""),
@@ -388,7 +409,7 @@ def _register_tools(server: FastMCP) -> None:
 
         return await asyncio.to_thread(send)
 
-    @server.tool(annotations=_WRITE)
+    @server.tool(annotations=_DESTRUCTIVE)
     async def thread_delete(name: str) -> dict[str, Any]:
         """Delete a persistent thread and its stored history.
 

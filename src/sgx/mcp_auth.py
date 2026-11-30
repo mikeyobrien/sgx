@@ -162,23 +162,23 @@ class SgxOAuthProvider(
             registered = self._data.setdefault("client_registered_at", {})
             client_id = client_info.client_id
             if client_id not in clients and len(clients) >= _MAX_CLIENTS:
-                # Evict the oldest registration; clients re-register on demand.
-                oldest_id = min(
-                    clients,
-                    key=lambda cid: registered.get(cid, 0),
-                )
+                # DCR is unauthenticated, so an eviction policy that drops live
+                # tokens would let anyone log the operator out by spraying
+                # /register. Only idle registrations (no live tokens) are
+                # evictable; if there are none, refuse the registration.
+                active = {v.get("client_id") for v in self._data["access_tokens"].values()} | {
+                    v.get("client_id") for v in self._data["refresh_tokens"].values()
+                }
+                idle = [cid for cid in clients if cid not in active]
+                if not idle:
+                    raise HTTPException(
+                        429,
+                        f"{_MAX_CLIENTS} clients are registered and all hold active tokens; "
+                        "revoke one before registering another.",
+                    )
+                oldest_id = min(idle, key=lambda cid: registered.get(cid, 0))
                 clients.pop(oldest_id, None)
                 registered.pop(oldest_id, None)
-                self._data["access_tokens"] = {
-                    k: v
-                    for k, v in self._data["access_tokens"].items()
-                    if v.get("client_id") != oldest_id
-                }
-                self._data["refresh_tokens"] = {
-                    k: v
-                    for k, v in self._data["refresh_tokens"].items()
-                    if v.get("client_id") != oldest_id
-                }
             clients[client_id] = json.loads(client_info.model_dump_json())
             registered[client_id] = time.time()
             self._save()
@@ -434,20 +434,29 @@ class SgxOAuthProvider(
             self._global_failures = [
                 t for t in self._global_failures if now - t < _FAILED_LOGIN_WINDOW_SECONDS
             ]
-            too_many_globally = len(self._global_failures) >= _MAX_GLOBAL_FAILED_LOGINS
-        if len(attempts) >= _MAX_FAILED_LOGINS or too_many_globally:
-            raise HTTPException(429, "Too many failed attempts. Try again later.")
+            if (
+                len(attempts) >= _MAX_FAILED_LOGINS
+                or len(self._global_failures) >= _MAX_GLOBAL_FAILED_LOGINS
+            ):
+                raise HTTPException(429, "Too many failed attempts. Try again later.")
 
-        if not secrets.compare_digest(password, self._password):
-            with self._lock:
-                self._failed_logins[source].append(now)
+            if not secrets.compare_digest(password, self._password):
+                self._failed_logins.setdefault(source, []).append(now)
                 self._global_failures.append(now)
-            raise HTTPException(401, "Invalid password")
+                raise HTTPException(401, "Invalid password")
 
-        pending = self._get_pending(login_id)
-        code = f"sgx_code_{secrets.token_urlsafe(24)}"
-        granted = [s for s in pending["scopes"] if s == SCOPE] or [SCOPE]
-        with self._lock:
+            # Checked and consumed under one lock: a double-submit cannot mint
+            # two codes, and a valid login cannot race a failed-attempt eviction.
+            pending = self._pending.get(login_id)
+            if not pending or pending["expires_at"] < now:
+                raise HTTPException(
+                    400, "Invalid or expired login state. Start the connection again."
+                )
+            self._pending.pop(login_id, None)
+            self._failed_logins.pop(source, None)
+
+            code = f"sgx_code_{secrets.token_urlsafe(24)}"
+            granted = [scope for scope in pending["scopes"] if scope == SCOPE] or [SCOPE]
             self._codes[code] = AuthorizationCode(
                 code=code,
                 client_id=pending["client_id"],
@@ -459,8 +468,6 @@ class SgxOAuthProvider(
                 resource=pending.get("resource"),
                 subject="operator",
             )
-            del self._pending[login_id]
-            self._failed_logins.pop(source, None)
         redirect = construct_redirect_uri(
             pending["redirect_uri"], code=code, state=pending.get("client_state") or ""
         )

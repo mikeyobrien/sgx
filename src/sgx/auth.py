@@ -119,36 +119,49 @@ class XaiAuthStore:
                 }
         return None
 
-    def refresh_sgx_access_token(self) -> bool:
+    def refresh_sgx_access_token(self, *, stale_access_token: Optional[str] = None) -> bool:
         """Force a refresh of the native sgx access token via its refresh_token.
 
-        Returns True when fresh tokens were obtained and persisted. Returns
-        False when there is nothing to refresh with or the provider refused.
-        Never raises for provider-side failures — callers decide the fallback.
-        """
-        data = _load_json(self.sgx_auth_path)
-        providers = data.get("providers", {}) or {}
-        entry = providers.get("xai-oauth")
-        if not isinstance(entry, dict):
-            return False
-        refresh_token = str(entry.get("refresh_token") or "").strip()
-        if not refresh_token:
-            self.diagnostics.append(
-                "sgx xAI OAuth token needs refresh but no refresh_token is stored"
-            )
-            return False
-        # Lazy import: auth_login imports this module at its top level.
-        from .auth_login import refresh_xai_tokens
+        Runs entirely under the store lock: the refresh token rotates on use, so
+        two processes refreshing concurrently would double-spend it and can get
+        the session revoked. When ``stale_access_token`` is supplied and the
+        stored token has already changed, another process refreshed first and
+        this returns True without spending the refresh token again.
 
-        try:
-            payload = refresh_xai_tokens(refresh_token=refresh_token)
-        except RuntimeError as exc:
-            self.diagnostics.append(
-                f"sgx xAI OAuth token refresh failed: {_redact_auth_error_text(str(exc))}"
-            )
-            return False
-        self.save_xai_oauth(payload, base_url=entry.get("base_url"))
-        return True
+        Returns True when fresh tokens are in place. Returns False when there is
+        nothing to refresh with or the provider refused. Never raises for
+        provider-side failures — callers decide the fallback.
+        """
+        with _store_lock(self.sgx_auth_path):
+            data = _load_json(self.sgx_auth_path)
+            providers = data.get("providers", {}) or {}
+            entry = providers.get("xai-oauth")
+            if not isinstance(entry, dict):
+                return False
+            current_token = str(entry.get("access_token") or entry.get("api_key") or "").strip()
+            if stale_access_token and current_token and current_token != stale_access_token:
+                # Someone else already rotated the token while we were waiting.
+                return True
+            refresh_token = str(entry.get("refresh_token") or "").strip()
+            if not refresh_token:
+                self.diagnostics.append(
+                    "sgx xAI OAuth token needs refresh but no refresh_token is stored"
+                )
+                return False
+            # Lazy import: auth_login imports this module at its top level.
+            from .auth_login import refresh_xai_tokens
+
+            try:
+                payload = refresh_xai_tokens(refresh_token=refresh_token)
+            except RuntimeError as exc:
+                self.diagnostics.append(
+                    f"sgx xAI OAuth token refresh failed: {_redact_auth_error_text(str(exc))}"
+                )
+                return False
+            # Already holding the lock: use the locked body, never save_xai_oauth()
+            # (whose flock on a second descriptor would deadlock).
+            self._save_xai_oauth_locked(payload, base_url=entry.get("base_url"))
+            return True
 
     def resolve_sgx_xai_oauth(self) -> Optional[Dict[str, Any]]:
         """Load the native sgx xAI OAuth credentials, refreshing when expired.

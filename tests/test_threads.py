@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 # We will import from the module we're about to build
-from sgx.threads import ThreadStorage, ThreadNotFoundError
+from sgx.threads import ThreadNameCollisionError, ThreadNotFoundError, ThreadStorage
 
 
 def test_create_new_agent():
@@ -181,3 +181,85 @@ def test_thread_turns_fallback_extracts_real_api_shape():
         turns = thread_turns(thread, 5, retrieve=fake_retrieve)
         assert turns == [{"response_id": "r1", "user": "", "grok": "mcp ok"}]
         assert thread_turns(thread, 0, retrieve=fake_retrieve) == []
+
+
+# --- Collision safety, legacy paths, delete guards, permissions ---
+
+
+def test_names_that_sanitize_alike_get_distinct_files(tmp_path):
+    storage = ThreadStorage(base_path=tmp_path)
+
+    storage.create(name="a b", model="grok-4.7")
+    storage.create(name="a/b", model="grok-4.7")
+
+    assert storage._get_thread_path("a b") != storage._get_thread_path("a/b")
+    assert storage.load("a b").name == "a b"
+    assert storage.load("a/b").name == "a/b"
+
+
+def test_case_variants_are_distinct_threads(tmp_path):
+    storage = ThreadStorage(base_path=tmp_path)
+
+    storage.create(name="Alpha", model="grok-4.7")
+    storage.create(name="alpha", model="grok-4.7")
+
+    assert storage.load("Alpha").name == "Alpha"
+    assert storage.load("alpha").name == "alpha"
+
+
+def test_pre_hash_legacy_thread_still_loads(tmp_path):
+    """Threads written before hashed filenames must keep working."""
+    import json
+
+    threads_dir = tmp_path / "threads"
+    threads_dir.mkdir(parents=True)
+    (threads_dir / "my_research_agent.json").write_text(
+        json.dumps(
+            {
+                "name": "My Research Agent!",
+                "model": "grok-4.3",
+                "response_ids": [],
+                "created_at": "",
+                "last_used": "",
+                "turns": [],
+            }
+        )
+    )
+    storage = ThreadStorage(base_path=tmp_path)
+
+    assert storage.load("My Research Agent!").name == "My Research Agent!"
+
+
+def test_delete_refuses_a_file_holding_another_name(tmp_path):
+    import json
+
+    threads_dir = tmp_path / "threads"
+    threads_dir.mkdir(parents=True)
+    (threads_dir / "alpha.json").write_text(
+        json.dumps({"name": "Alpha", "model": "grok-4.3", "response_ids": []})
+    )
+    storage = ThreadStorage(base_path=tmp_path)
+
+    with pytest.raises(ThreadNameCollisionError):
+        storage.delete("alpha")
+    assert (threads_dir / "alpha.json").exists()
+
+
+def test_thread_file_is_private(tmp_path):
+    storage = ThreadStorage(base_path=tmp_path)
+    storage.create(name="secret", model="grok-4.7")
+
+    path = storage._get_thread_path("secret")
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_locked_block_supports_multi_step_updates(tmp_path):
+    storage = ThreadStorage(base_path=tmp_path)
+    storage.create(name="multi", model="grok-4.7")
+
+    with storage.locked("multi"):
+        storage.append_response_unlocked("multi", "resp_a", user="u1", grok="g1")
+        storage.append_response_unlocked("multi", "resp_b", user="u2", grok="g2")
+
+    thread = storage.load("multi")
+    assert thread.response_ids == ["resp_a", "resp_b"]

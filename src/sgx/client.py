@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from . import __version__
-from .auth import XaiAuthStore, get_xai_auth
+from .auth import XaiAuthStore
 
 # Single source of truth for the default model: cli, preparser, and the MCP
 # server all import this so a bump can never leave one surface behind.
@@ -28,6 +28,8 @@ _RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 _MAX_ATTEMPTS = 3
 _BACKOFF_BASE_SECONDS = 0.5
 _BACKOFF_MAX_SECONDS = 8.0
+# A server-supplied Retry-After is honoured but never allowed to hang a caller.
+_RETRY_AFTER_CAP_SECONDS = 30.0
 # Response-body words that mean "your credentials are the problem", as opposed
 # to a plan/tier/quota refusal that a token refresh cannot fix.
 _AUTH_FAILURE_WORDS = ("token", "unauthorized", "unauthenticated", "expired", "invalid auth")
@@ -54,22 +56,12 @@ class XaiApiError(RuntimeError):
         self.retryable = retryable
 
 
-def _refresh_sgx_token_now() -> bool:
-    """Force-refresh the native sgx access token. True when it was refreshed."""
+def _refresh_sgx_token_now(stale_access_token: Optional[str] = None) -> bool:
+    """Force-refresh the native sgx access token. True when fresh token is in place."""
     try:
-        return XaiAuthStore().refresh_sgx_access_token()
+        return XaiAuthStore().refresh_sgx_access_token(stale_access_token=stale_access_token)
     except Exception:
         return False
-
-
-def _active_source() -> Optional[str]:
-    """Which credential source a store-resolved call will use ('sgx', 'hermes', ...)."""
-    try:
-        from .auth import resolve_credentials
-
-        return str(resolve_credentials().get("source") or "")
-    except Exception:
-        return None
 
 
 def _looks_like_auth_failure(status_code: int, body: str) -> bool:
@@ -98,15 +90,47 @@ def _backoff_seconds(attempt: int) -> float:
     return min(_BACKOFF_MAX_SECONDS, _BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)))
 
 
+def _resolve_auth(
+    credentials: Optional[Dict[str, str]],
+) -> tuple[str, str, str]:
+    """Resolve (api_key, base_url, source) exactly once, with the source intact.
+
+    Resolving here (instead of calling resolve_credentials() separately for the
+    refresh decision) avoids a second credential lookup — Hermes resolution can
+    shell out — and removes the window where the checked source and the sent
+    token could disagree.
+    """
+    if credentials:
+        api_key = (credentials.get("api_key") or "").strip()
+        base_url = (credentials.get("base_url") or "https://api.x.ai/v1").strip().rstrip("/")
+        source = str(credentials.get("source") or "override")
+        if not api_key:
+            raise RuntimeError(
+                "No xAI credentials found.\nRun `sgx auth login` or set XAI_API_KEY."
+            )
+        if not base_url.startswith("http"):
+            raise RuntimeError(f"Invalid base_url for xAI: {base_url or '(empty)'}")
+        return api_key, base_url, source
+
+    from .auth import resolve_credentials
+
+    resolved = resolve_credentials()
+    return (
+        str(resolved["api_key"]),
+        str(resolved["base_url"]).rstrip("/"),
+        str(resolved.get("source") or resolved.get("provider") or ""),
+    )
+
+
 def _send(
     method: str,
     path: str,
     *,
     json_body: Optional[dict],
     timeout: float,
-    credentials: Optional[Dict[str, str]],
+    auth: tuple[str, str, str],
 ) -> httpx.Response:
-    api_key, base_url = get_xai_auth(credentials)
+    api_key, base_url, _source = auth
     headers = {
         "Authorization": f"Bearer {api_key}",
         "User-Agent": USER_AGENT,
@@ -133,40 +157,45 @@ def _api_request(
 ) -> httpx.Response:
     """Send one xAI API request with bounded retries and a scoped auth refresh.
 
-    - Transport failures (timeout, DNS, connection reset) raise XaiApiError
-      after the retries are exhausted instead of leaking httpx exceptions.
-    - 429/502/503/504 retry with exponential backoff (honouring Retry-After).
-      POSTs only retry 429 — a 5xx may already have been processed and billed.
-    - A 401 (or a credentials-flavoured 403) triggers one token refresh, but
-      only when the active source is the native sgx store; an explicit
-      credential override or an XAI_API_KEY/Hermes credential is never
-      silently swapped for a rotated sgx token.
-    """
-    attempts = max(1, max_retries + 1)
-    refresh_allowed = credentials is None and _active_source() == "sgx"
-    refreshed = False
+    Retry safety is deliberate: a POST may already have been accepted (and
+    billed) when a read/protocol error surfaces, so only pre-send connection
+    failures and 429 are replayed for non-GET requests. GETs retry the full
+    transient set.
 
-    for attempt in range(1, attempts + 1):
+    A 401 (or credentials-flavoured 403) triggers one token refresh, but only
+    when the resolved credential source is the native sgx store — an explicit
+    override or an XAI_API_KEY/Hermes credential is never silently swapped for
+    a rotated sgx token, and plan/tier 403s are not retried.
+    """
+    auth = _resolve_auth(credentials)
+    refresh_allowed = auth[2] == "sgx"
+    refreshed = False
+    attempt = 0
+
+    while True:
+        attempt += 1
+        is_get = method.upper() == "GET"
         try:
-            resp = _send(
-                method, path, json_body=json_body, timeout=timeout, credentials=credentials
-            )
-        except httpx.TimeoutException as exc:
-            if attempt < attempts:
-                time.sleep(_backoff_seconds(attempt))
-                continue
-            raise XaiApiError(
-                f"xAI API request timed out after {timeout:.0f}s ({method} {path}). "
-                "Retry, or raise the timeout for long research runs.",
-                retryable=True,
-            ) from exc
-        except httpx.RequestError as exc:
-            if attempt < attempts:
+            resp = _send(method, path, json_body=json_body, timeout=timeout, auth=auth)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # Pre-send: nothing reached the API, safe to replay for any method.
+            if attempt <= max_retries:
                 time.sleep(_backoff_seconds(attempt))
                 continue
             raise XaiApiError(
                 f"Could not reach the xAI API ({method} {path}): {exc}. "
                 "Check network connectivity and the base URL.",
+                retryable=True,
+            ) from exc
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            # Post-send (read timeout, reset mid-response): the request may have
+            # been processed and billed, so only idempotent GETs are replayed.
+            if is_get and attempt <= max_retries:
+                time.sleep(_backoff_seconds(attempt))
+                continue
+            reason = "timed out" if isinstance(exc, httpx.TimeoutException) else "failed"
+            raise XaiApiError(
+                f"xAI API request {reason} ({method} {path}): {exc}",
                 retryable=True,
             ) from exc
 
@@ -177,19 +206,37 @@ def _api_request(
                 and _looks_like_auth_failure(resp.status_code, resp.text)
             ):
                 refreshed = True
-                if _refresh_sgx_token_now():
+                if _refresh_sgx_token_now(auth[0]):
+                    # Re-resolve the rotated token; this pass does not consume
+                    # the retry budget, so a final-attempt 401 still recovers.
+                    auth = _resolve_auth(None)
                     continue
             return resp
 
         retryable_status = resp.status_code in _RETRYABLE_STATUSES and (
-            method.upper() == "GET" or resp.status_code == 429
+            is_get or resp.status_code == 429
         )
-        if retryable_status and attempt < attempts:
-            time.sleep(_retry_after_seconds(resp) or _backoff_seconds(attempt))
+        if retryable_status and attempt <= max_retries:
+            retry_after = _retry_after_seconds(resp)
+            delay = (
+                _backoff_seconds(attempt)
+                if retry_after is None
+                else min(_RETRY_AFTER_CAP_SECONDS, retry_after)
+            )
+            time.sleep(delay)
             continue
         return resp
 
-    raise XaiApiError("xAI API request failed after retries", retryable=True)
+
+def normalize_date_range(
+    after: Optional[str], before: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate --after/--before and return them as canonical ISO dates."""
+    start = _validate_date(after, "--after")
+    end = _validate_date(before, "--before")
+    if start and end and start > end:
+        raise ValueError(f"--after ({start}) cannot be after --before ({end})")
+    return start, end
 
 
 def _raise_for_status(resp: httpx.Response, *, action: str) -> None:
@@ -344,10 +391,7 @@ def x_search(
 
     # Date validation happens before any billed call: a malformed --after would
     # otherwise reach the API as-is and waste a request.
-    after = _validate_date(after, "--after")
-    before = _validate_date(before, "--before")
-    if after and before and after > before:
-        raise ValueError(f"--after ({after}) cannot be after --before ({before})")
+    after, before = normalize_date_range(after, before)
 
     # Build x_search tool with optional date range filters
     x_search_tool: Dict[str, Any] = {"type": "x_search"}

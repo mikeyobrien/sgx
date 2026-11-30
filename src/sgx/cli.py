@@ -19,15 +19,23 @@ from . import __version__
 from .auth import XaiAuthStore, resolve_credentials
 from .auth_login import login_xai_device_oauth, login_xai_oauth
 from .client import (
+    BUILTIN_TOOLS,
     DEFAULT_MODEL,
     MULTI_AGENT_MODEL,
+    VALID_EFFORTS,
     create_response,
     multi_agent_research,
+    normalize_date_range,
     probe_connectivity,
     slim_search_result,
     x_search,
 )
-from .threads import ThreadNotFoundError, ThreadStorage, thread_turns
+from .threads import (
+    ThreadNameCollisionError,
+    ThreadNotFoundError,
+    ThreadStorage,
+    thread_turns,
+)
 
 import tempfile
 import webbrowser
@@ -58,6 +66,21 @@ def _handle_cli_error(
     else:
         rprint(f"[red]{prefix}:[/red] {e}")
     raise typer.Exit(exit_code)
+
+
+def _max_agents_cap() -> int:
+    """Operator-configurable ceiling for --agents (env: SGX_MAX_AGENTS)."""
+    try:
+        return max(1, int(os.environ.get("SGX_MAX_AGENTS", "16")))
+    except ValueError:
+        return 16
+
+
+def _effective_agents(agents: int, effort: str) -> int:
+    """Agents a run will actually use: explicit --agents, else effort's default."""
+    if agents:
+        return agents
+    return 16 if effort in ("high", "xhigh") else 4
 
 
 def _strip_code_fences(text: str) -> str:
@@ -224,6 +247,11 @@ def search(
     try:
         if json_output and (html or open_browser):
             raise ValueError("--html/--open cannot be combined with --json")
+        if dry_run and prompt:
+            raise ValueError(
+                "--dry-run cannot be combined with --prompt: the prompt preparser is "
+                "itself a billed LLM call. Pass keywords instead to preview the plan."
+            )
         # --prompt / -p mode: use preparser LLM to turn natural language into structured args
         if prompt:
             from .search_preparser import parse_search_intent
@@ -261,6 +289,7 @@ def search(
         effective_count = count if count is not None else 5
 
         if dry_run:
+            after, before = normalize_date_range(after, before)
             plan = {
                 "status": "success",
                 "dry_run": True,
@@ -451,13 +480,15 @@ def research(
                     f"[yellow]Note:[/yellow] --agents {agents} overrides --effort {effort}"
                 )
 
-        # Operational guard: an agent looping on research can burn quota fast,
-        # so the ceiling for --agents is configurable per environment.
-        max_agents = int(os.environ.get("SGX_MAX_AGENTS", "16") or 16)
-        if agents and agents > max_agents:
+        # Operational guard: an agent looping on research can burn quota fast.
+        # The cap is checked against the agents the run will really use, so
+        # "--effort high" cannot bypass it by leaving --agents unset.
+        effective_agents = _effective_agents(agents, final_effort)
+        max_agents = _max_agents_cap()
+        if effective_agents > max_agents:
             raise ValueError(
-                f"--agents {agents} exceeds SGX_MAX_AGENTS={max_agents}. "
-                "Raise SGX_MAX_AGENTS or use --agents 4."
+                f"This run would use {effective_agents} agents, above "
+                f"SGX_MAX_AGENTS={max_agents}. Raise SGX_MAX_AGENTS or use --agents 4."
             )
 
         if no_tools:
@@ -469,12 +500,19 @@ def research(
                 tool_list.append("web_search")
 
         if dry_run:
+            # A dry run must still catch bad input: otherwise it "succeeds" for
+            # a command that would fail after a long, billed run.
+            if final_effort not in VALID_EFFORTS:
+                raise ValueError(f"effort must be one of {sorted(VALID_EFFORTS)}")
+            unknown = sorted(set(tool_list) - BUILTIN_TOOLS)
+            if unknown:
+                raise ValueError(f"Unknown tool(s) {unknown}. Supported: {sorted(BUILTIN_TOOLS)}")
             plan = {
                 "status": "success",
                 "dry_run": True,
                 "query": query,
                 "effort": final_effort,
-                "agents": agents or (16 if final_effort in ("high", "xhigh") else 4),
+                "agents": effective_agents,
                 "tools": tool_list,
                 "model": MULTI_AGENT_MODEL,
                 "estimated_cost": "multi-agent run; ~110-150k input tokens and 12-14 tool calls at 4 agents",
@@ -689,8 +727,28 @@ def thread_send(
     """Send a message to a persistent thread (continues the conversation)."""
     storage = ThreadStorage()
 
+    tools = ["web_search", "x_search"] if web else None
+
     try:
-        thread = storage.load(name)
+        # Hold the thread lock across load -> create_response -> append: two
+        # concurrent sends otherwise read the same previous_response_id and
+        # branch the conversation (one turn silently vanishes from context).
+        with storage.locked(name):
+            thread = storage.load(name)
+            previous_id = thread.response_ids[-1] if thread.response_ids else None
+            result = create_response(
+                input=[{"role": "user", "content": message}],
+                model=thread.model,
+                previous_response_id=previous_id,
+                tools=tools,
+            )
+            new_id = result.get("id")
+            output = result.get("output_text", "").strip()
+            if new_id:
+                # Persist the turn text locally: the retrieve endpoint does not
+                # return user input, so this is the only durable transcript.
+                storage.append_response_unlocked(name, new_id, user=message, grok=output)
+            model = thread.model
     except ThreadNotFoundError as e:
         _handle_cli_error(
             e,
@@ -698,49 +756,30 @@ def thread_send(
             json_output=json_output,
             extra={"suggestion": f"sgx thread new {name}"},
         )
-
-    previous_id = thread.response_ids[-1] if thread.response_ids else None
-
-    tools = None
-    if web:
-        tools = ["web_search", "x_search"]
-
-    try:
-        result = create_response(
-            input=[{"role": "user", "content": message}],
-            model=thread.model,
-            previous_response_id=previous_id,
-            tools=tools,
-        )
-
-        new_id = result.get("id")
-        output = result.get("output_text", "").strip()
-        if new_id:
-            # Persist the turn text locally: the retrieve endpoint does not
-            # return user input, so this is the only durable transcript.
-            storage.append_response(name, new_id, user=message, grok=output)
-
-        if json_output:
-            response_data = {
-                "status": "success",
-                "thread": name,
-                "response_id": new_id,
-                "output_text": output,
-                "model": thread.model,
-                # Billed-token accounting for this turn (was silently dropped).
-                "usage": result.get("usage", {}) or {},
-            }
-            typer.echo(json.dumps(response_data, indent=2, default=str))
-            return
-
-        if output:
-            rprint(f"[bold]Thread:[/bold] {name}\n")
-            rprint(output)
-        else:
-            rprint("[yellow]No response text returned.[/yellow]")
-
+    except ThreadNameCollisionError as e:
+        _handle_cli_error(e, "Thread name collision", json_output=json_output)
     except Exception as e:
         _handle_cli_error(e, "Error sending to thread", json_output=json_output)
+        return
+
+    if json_output:
+        response_data = {
+            "status": "success",
+            "thread": name,
+            "response_id": new_id,
+            "output_text": output,
+            "model": model,
+            # Billed-token accounting for this turn (was silently dropped).
+            "usage": result.get("usage", {}) or {},
+        }
+        typer.echo(json.dumps(response_data, indent=2, default=str))
+        return
+
+    if output:
+        rprint(f"[bold]Thread:[/bold] {name}\n")
+        rprint(output)
+    else:
+        rprint("[yellow]No response text returned.[/yellow]")
 
 
 @thread_app.command("list")
@@ -1084,6 +1123,14 @@ def auth_login(
     # Under --json there is no human to answer a confirm(), so importing is
     # opt-in via --import-grok-cli and the flow never blocks on a prompt.
     grok_creds = store.load_grok_cli_xai_oauth()
+    if import_grok_cli and not grok_creds:
+        # Explicitly asked for a non-interactive import: falling through to the
+        # browser flow here would block a scripted caller for up to --timeout.
+        _handle_cli_error(
+            RuntimeError("No official Grok CLI credentials found in ~/.grok/auth.json"),
+            "Failed to import Grok CLI credentials",
+            json_output=json_output,
+        )
     if grok_creds:
         use_grok_creds = import_grok_cli or (
             not json_output

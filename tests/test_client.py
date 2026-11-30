@@ -162,11 +162,20 @@ def test_server_error_on_post_is_not_retried(httpx_mock):
     assert len(httpx_mock.get_requests()) == 1
 
 
+def _patch_auth_source(monkeypatch, source: str) -> None:
+    """Make credential resolution hermetic (never read the host's ~/.sgx)."""
+    monkeypatch.setattr(
+        client_mod,
+        "_resolve_auth",
+        lambda credentials: ("xai-fake-key", "https://api.x.ai/v1", source),
+    )
+
+
 def test_401_refreshes_only_for_native_sgx_credentials(httpx_mock, monkeypatch):
-    monkeypatch.setattr(client_mod, "_active_source", lambda: "sgx")
+    _patch_auth_source(monkeypatch, "sgx")
     refreshed: list[bool] = []
 
-    def fake_refresh() -> bool:
+    def fake_refresh(_stale: str | None = None) -> bool:
         refreshed.append(True)
         return True
 
@@ -183,10 +192,10 @@ def test_401_refreshes_only_for_native_sgx_credentials(httpx_mock, monkeypatch):
 
 
 def test_401_does_not_swap_an_env_key_for_an_sgx_token(httpx_mock, monkeypatch):
-    monkeypatch.setattr(client_mod, "_active_source", lambda: "env")
+    _patch_auth_source(monkeypatch, "env")
     refreshed: list[bool] = []
     monkeypatch.setattr(
-        client_mod, "_refresh_sgx_token_now", lambda: refreshed.append(True) or True
+        client_mod, "_refresh_sgx_token_now", lambda _stale=None: refreshed.append(True) or True
     )
     httpx_mock.add_response(
         url="https://api.x.ai/v1/responses", status_code=401, json={"error": "invalid key"}
@@ -201,10 +210,10 @@ def test_401_does_not_swap_an_env_key_for_an_sgx_token(httpx_mock, monkeypatch):
 
 
 def test_403_plan_tier_error_does_not_trigger_refresh(httpx_mock, monkeypatch):
-    monkeypatch.setattr(client_mod, "_active_source", lambda: "sgx")
+    _patch_auth_source(monkeypatch, "sgx")
     refreshed: list[bool] = []
     monkeypatch.setattr(
-        client_mod, "_refresh_sgx_token_now", lambda: refreshed.append(True) or True
+        client_mod, "_refresh_sgx_token_now", lambda _stale=None: refreshed.append(True) or True
     )
     httpx_mock.add_response(
         url="https://api.x.ai/v1/responses",
@@ -311,3 +320,77 @@ def test_user_agent_carries_package_version():
     from sgx.client import USER_AGENT
 
     assert USER_AGENT.startswith(f"sgx/{__version__}")
+
+
+def test_read_timeout_on_post_is_not_retried(httpx_mock, monkeypatch):
+    """A read timeout means the request may already be billed: never replay a POST."""
+    _patch_auth_source(monkeypatch, "sgx")
+    httpx_mock.add_exception(
+        httpx.ReadTimeout("slow"), url="https://api.x.ai/v1/responses", is_reusable=True
+    )
+
+    with pytest.raises(XaiApiError, match="timed out"):
+        x_search("q")
+
+    assert len(httpx_mock.get_requests()) == 1
+
+
+def test_read_timeout_on_get_is_retried(httpx_mock, monkeypatch):
+    _patch_auth_source(monkeypatch, "sgx")
+    httpx_mock.add_exception(
+        httpx.ReadTimeout("slow"), url="https://api.x.ai/v1/models", is_reusable=True
+    )
+
+    probe = client_mod.probe_connectivity()
+
+    assert probe["ok"] is False
+    assert len(httpx_mock.get_requests()) == 3  # GET retries the full transient set
+
+
+def test_401_on_final_attempt_still_uses_the_refreshed_token(httpx_mock, monkeypatch):
+    """A refresh must not be swallowed by an exhausted retry budget."""
+    _patch_auth_source(monkeypatch, "sgx")
+    monkeypatch.setattr(client_mod, "_refresh_sgx_token_now", lambda _stale=None: True)
+    httpx_mock.add_response(
+        url="https://api.x.ai/v1/responses", status_code=401, json={"error": "expired token"}
+    )
+    httpx_mock.add_response(url="https://api.x.ai/v1/responses", json=PURE_X_PAYLOAD)
+
+    resp = client_mod._api_request("POST", "/responses", json_body={}, max_retries=0)
+
+    assert resp.status_code == 200
+    assert len(httpx_mock.get_requests()) == 2
+
+
+def test_retry_after_is_capped(httpx_mock, monkeypatch):
+    _patch_auth_source(monkeypatch, "sgx")
+    slept: list[float] = []
+    monkeypatch.setattr(client_mod.time, "sleep", lambda seconds: slept.append(seconds))
+    httpx_mock.add_response(
+        url="https://api.x.ai/v1/responses",
+        status_code=429,
+        headers={"retry-after": "3600"},
+        json={"error": "slow down"},
+    )
+    httpx_mock.add_response(url="https://api.x.ai/v1/responses", json=PURE_X_PAYLOAD)
+
+    x_search("q")
+
+    assert slept and slept[0] <= client_mod._RETRY_AFTER_CAP_SECONDS
+
+
+def test_retry_after_zero_does_not_fall_back_to_backoff(httpx_mock, monkeypatch):
+    _patch_auth_source(monkeypatch, "sgx")
+    slept: list[float] = []
+    monkeypatch.setattr(client_mod.time, "sleep", lambda seconds: slept.append(seconds))
+    httpx_mock.add_response(
+        url="https://api.x.ai/v1/responses",
+        status_code=429,
+        headers={"retry-after": "0"},
+        json={"error": "slow down"},
+    )
+    httpx_mock.add_response(url="https://api.x.ai/v1/responses", json=PURE_X_PAYLOAD)
+
+    x_search("q")
+
+    assert slept == [0.0]
