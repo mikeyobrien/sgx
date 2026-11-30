@@ -97,7 +97,7 @@ Generate the complete standalone visual HTML explainer now."""
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            model="grok-4.3",
+            model="grok-4.7",
             tools=[],
         )
         html_content = _strip_code_fences(html_result.get("output_text", ""))
@@ -160,7 +160,7 @@ def search(
     ),
     count: int = typer.Option(5, "--count", "-c", min=1, max=20, help="Number of results (1-20)"),
     model: Optional[str] = typer.Option(
-        None, "--model", "-m", help="Grok 4 model to use (default: grok-4.3)"
+        None, "--model", "-m", help="Grok 4 model to use (default: grok-4.7)"
     ),
     web: bool = typer.Option(
         False, "--web", "-w", help="Also enable general web search (hybrid X + web results)"
@@ -545,7 +545,7 @@ def doctor(
 @thread_app.command("new")
 def thread_new(
     name: str = typer.Argument(..., help="Name for the new research thread"),
-    model: str = typer.Option("grok-4.3", "--model", "-m", help="Model to use for this thread"),
+    model: str = typer.Option("grok-4.7", "--model", "-m", help="Model to use for this thread"),
     force: bool = typer.Option(
         False, "--force", help="Recreate (discarding history) if the thread already exists"
     ),

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Default model is now `grok-4.7` (latest released Grok 4) for `search`, new `thread` defaults, and the `--prompt` preparser, replacing `grok-4.3`. Pass `--model` to pin a different Grok 4 model.
+
 ## [0.3.0] - 2026-10-15
 
 ### Added
