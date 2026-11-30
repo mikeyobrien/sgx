@@ -3,12 +3,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterator, List, Optional
+
+try:  # POSIX advisory locking; absent on Windows, where we degrade to in-process only
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -53,6 +62,10 @@ class ThreadExistsError(Exception):
     pass
 
 
+class ThreadNameCollisionError(Exception):
+    """Two different thread names map to the same file (pre-hash legacy data)."""
+
+
 class ThreadStorage:
     """Manages persistent research threads stored as JSON files under a base directory."""
 
@@ -64,14 +77,38 @@ class ThreadStorage:
         self.threads_dir.mkdir(parents=True, exist_ok=True)
 
     def _sanitize_name(self, name: str) -> str:
-        """Convert thread name to a safe filename."""
+        """Convert thread name to a safe filename component."""
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", name)
         name = re.sub(r"_+", "_", name).strip("_")
         return name.lower() or "unnamed"
 
     def _get_thread_path(self, name: str) -> Path:
-        safe_name = self._sanitize_name(name)
-        return self.threads_dir / f"{safe_name}.json"
+        """Resolve the file for a thread name.
+
+        Names that survive sanitizing unchanged keep their historical filename
+        (so existing threads keep working). Names that would collide after
+        sanitizing — "a b", "a/b", "A_B" all become "a_b" — get a short hash
+        suffix so distinct threads never share a file.
+        """
+        safe = self._sanitize_name(name)
+        if safe != name.strip().lower():
+            digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+            safe = f"{safe}-{digest}"
+        return self.threads_dir / f"{safe}.json"
+
+    @contextlib.contextmanager
+    def _locked(self, name: str) -> Iterator[None]:
+        """Cross-process advisory lock for one thread (no-op without fcntl)."""
+        if fcntl is None:  # pragma: no cover - Windows
+            yield
+            return
+        lock_path = self._get_thread_path(name).with_suffix(".lock")
+        with open(lock_path, "a+") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def exists(self, name: str) -> bool:
         return self._get_thread_path(name).exists()
@@ -85,26 +122,27 @@ class ThreadStorage:
     ) -> Thread:
         """Create a new persistent research thread.
 
-        Raises ThreadExistsError if a thread with this (sanitized) name
-        already exists, unless exist_ok=True — recreating a thread discards
-        its response history, so it must never happen silently.
+        Raises ThreadExistsError if a thread with this name already exists,
+        unless exist_ok=True — recreating a thread discards its response
+        history, so it must never happen silently.
         """
-        if not exist_ok and self.exists(name):
-            raise ThreadExistsError(f"Thread '{name}' already exists")
-        now = datetime.now(timezone.utc).isoformat()
+        with self._locked(name):
+            if not exist_ok and self.exists(name):
+                raise ThreadExistsError(f"Thread '{name}' already exists")
+            now = datetime.now(timezone.utc).isoformat()
 
-        response_ids = [initial_response_id] if initial_response_id else []
+            response_ids = [initial_response_id] if initial_response_id else []
 
-        thread = Thread(
-            name=name,
-            model=model,
-            response_ids=response_ids,
-            created_at=now,
-            last_used=now,
-        )
+            thread = Thread(
+                name=name,
+                model=model,
+                response_ids=response_ids,
+                created_at=now,
+                last_used=now,
+            )
 
-        self._save_thread(thread)
-        return thread
+            self._save_thread(thread)
+            return thread
 
     def load(self, name: str) -> Thread:
         """Load an existing thread by its original name."""
@@ -114,6 +152,13 @@ class ThreadStorage:
             raise ThreadNotFoundError(f"Thread '{name}' not found")
 
         data = json.loads(path.read_text())
+        stored_name = data.get("name")
+        if stored_name is not None and stored_name != name:
+            # Two names sanitized to the same file before hashing was added.
+            raise ThreadNameCollisionError(
+                f"Thread name '{name}' maps to the same file as '{stored_name}'. "
+                "Rename one of them or recreate it with `sgx thread new`."
+            )
         return Thread.from_dict(data)
 
     def append_response(
@@ -124,16 +169,25 @@ class ThreadStorage:
         grok: Optional[str] = None,
     ) -> Thread:
         """Append a new response ID (and, when known, the turn text) to a thread."""
-        thread = self.load(name)
-        thread.response_ids.append(response_id)
-        if user is not None or grok is not None:
-            thread.turns.append(
-                {"response_id": response_id, "user": user or "", "grok": grok or ""}
-            )
-        thread.last_used = datetime.now(timezone.utc).isoformat()
+        with self._locked(name):
+            thread = self.load(name)
+            thread.response_ids.append(response_id)
+            if user is not None or grok is not None:
+                thread.turns.append(
+                    {"response_id": response_id, "user": user or "", "grok": grok or ""}
+                )
+            thread.last_used = datetime.now(timezone.utc).isoformat()
 
-        self._save_thread(thread)
-        return thread
+            self._save_thread(thread)
+            return thread
+
+    def delete(self, name: str) -> None:
+        """Delete a thread's stored history (there is no undo)."""
+        with self._locked(name):
+            path = self._get_thread_path(name)
+            if not path.exists():
+                raise ThreadNotFoundError(f"Thread '{name}' not found")
+            path.unlink()
 
     def list(self) -> List[Thread]:
         """Return all threads, sorted by creation time (oldest first)."""
@@ -151,8 +205,21 @@ class ThreadStorage:
         return threads
 
     def _save_thread(self, thread: Thread) -> None:
+        """Atomically write one thread file (0600, same-directory temp + replace)."""
         path = self._get_thread_path(thread.name)
-        path.write_text(json.dumps(thread.to_dict(), indent=2))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.stem}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(thread.to_dict(), handle, indent=2)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
 
 
 def thread_turns(thread: Thread, limit: int, retrieve=None) -> List[dict]:
