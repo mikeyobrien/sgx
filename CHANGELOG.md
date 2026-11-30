@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
 ### Added
 - `--dry-run` on `sgx search` and `sgx research`: prints the resolved query, model, effort/tools and filters without calling xAI.
 - `sgx thread delete <name>` and the MCP `thread_delete` tool.
